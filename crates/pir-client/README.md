@@ -57,6 +57,4 @@ The returned `ImtProofData { root, nf_bounds, leaf_pos, path: [Fp; 29] }` is the
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0, as upstream. The license texts are in the
-[upstream repository](https://github.com/valargroup/vote-nullifier-pir); this
-repository does not carry separate `LICENSE-MIT` / `LICENSE-APACHE` files.
+Dual-licensed under MIT or Apache-2.0, as upstream. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).

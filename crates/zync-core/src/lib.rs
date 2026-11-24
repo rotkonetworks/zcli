@@ -29,7 +29,7 @@
 //! enable `wasm` or `wasm-parallel`:
 //!
 //! ```toml
-//! zync-core = { version = "0.7", default-features = false, features = ["wasm-parallel"] }
+//! zync-core = { version = "0.6", default-features = false, features = ["wasm-parallel"] }
 //! ```
 //!
 //! WASM parallel scanning requires `SharedArrayBuffer` (COOP/COEP headers)

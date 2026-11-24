@@ -1,7 +1,7 @@
 // frost-spend — FROST threshold spend authorization for Zcash Orchard
 //
 // shared crate used by both zcli (native) and zafu (wasm).
-// wraps the ZF's FROST libraries + conradoplg's orchard fork.
+// wraps the ZF's FROST libraries + zakura-orchard (no fork; see keys::frost_fvk).
 //
 // crypto provenance:
 //   - zakura-reddsa-frost 4.0.0 (Zakura Common 4.0): FROST(Pallas, BLAKE2b-512)

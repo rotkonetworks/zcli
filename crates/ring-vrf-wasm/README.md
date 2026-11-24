@@ -42,4 +42,4 @@ about 590 KB) are embedded in the binary at compile time.
 
 ## License
 
-The manifest does not declare a license of its own; the repository is MIT.
+MIT

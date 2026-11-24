@@ -1,7 +1,7 @@
 //! WASM-compatible parallel note scanner for Orchard
 //!
-//! This module provides trial decryption of Orchard notes using PreparedIncomingViewingKey
-//! from orchard 0.7. It's designed to work in both native and WASM environments:
+//! This module provides trial decryption of Orchard notes using orchard's
+//! PreparedIncomingViewingKey. It's designed to work in both native and WASM environments:
 //!
 //! - Native: Uses rayon for parallel scanning across CPU cores
 //! - WASM: Uses wasm-bindgen-rayon for multi-threaded scanning via Web Workers

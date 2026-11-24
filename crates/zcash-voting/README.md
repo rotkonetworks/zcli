@@ -267,6 +267,4 @@ This release line requires Rust 1.88 or newer.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0, as upstream. The license texts are in the
-[upstream repository](https://github.com/valargroup/zcash_voting); this
-repository does not carry separate `LICENSE-MIT` / `LICENSE-APACHE` files.
+Dual-licensed under MIT or Apache-2.0, as upstream. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).

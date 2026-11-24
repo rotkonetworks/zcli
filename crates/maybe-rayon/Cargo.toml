@@ -2,6 +2,7 @@
 name = "maybe-rayon"
 version = "0.1.1"
 edition = "2021"
+license = "MIT"
 description = "Local fork: rayon wrapper compatible with halo2_proofs on wasm32+atomics"
 
 [features]

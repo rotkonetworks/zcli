@@ -26,3 +26,7 @@ depended on directly.
 Whether `threads` ends up enabled is decided by the crates above it. In the
 browser builds of `zafu-wasm` it stays off for halo2's own parallelism and the
 crate runs single-threaded; in the native `zcli` build it is on.
+
+## License
+
+MIT, as upstream.

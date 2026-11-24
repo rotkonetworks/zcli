@@ -23,8 +23,9 @@
 //!    root, so the server cannot choose which blocks answer;
 //! 5. epochs link through `hashPrevBlock` down to a hardcoded anchor block.
 //!
-//! What it does NOT give you: nullifiers are not in the history tree, so
-//! spent-status still comes from NOMT proofs. Difficulty adjustment between
+//! What it does NOT give you: nullifiers are not in the history tree, so a
+//! wallet finds its spends by scanning blocks and matching nullifiers itself.
+//! Difficulty adjustment between
 //! sampled blocks is not re-derived (ZIP-221 calls FlyClient's guarantee under
 //! Zcash's per-block difficulty adjustment heuristic).
 //!
