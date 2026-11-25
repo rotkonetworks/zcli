@@ -37,11 +37,11 @@ const SLED_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 static OPEN_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// a zclid socket sits beside the wallet db it serves
+/// a zclid answering on the socket beside the wallet db it serves
 fn daemon_socket_present(wallet_path: &str) -> bool {
     std::path::Path::new(wallet_path)
         .parent()
-        .map(|d| d.join("zclid.sock").exists())
+        .map(|d| std::os::unix::net::UnixStream::connect(d.join("zclid.sock")).is_ok())
         .unwrap_or(false)
 }
 
@@ -289,7 +289,7 @@ impl Wallet {
                     return Err(Error::Wallet(format!(
                         "wallet db {} is held by zclid; this command is not routed through \
                          the daemon yet. Stop it first (systemctl --user stop zclid), or use \
-                         a daemon-routed command (balance, notes, sync, send)",
+                         a daemon-routed command (view balance, view notes, init sync)",
                         path
                     )));
                 }

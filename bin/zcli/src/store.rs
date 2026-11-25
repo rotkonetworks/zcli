@@ -325,7 +325,7 @@ mod tests {
     async fn open_reports_a_held_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wallet");
-        std::fs::write(dir.path().join("zclid.sock"), b"").unwrap();
+        let _daemon = std::os::unix::net::UnixListener::bind(dir.path().join("zclid.sock")).unwrap();
         let _held = WalletStore::open(path.to_str().unwrap()).await.unwrap();
         let t = std::time::Instant::now();
         let err = WalletStore::open(path.to_str().unwrap()).await.err().unwrap();
