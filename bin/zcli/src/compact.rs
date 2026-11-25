@@ -122,6 +122,13 @@ pub fn compact(path: &str, prune_foreign_nullifiers: bool) -> Result<CompactRepo
     }
     drop(src);
 
+    // the fresh dir was made under the umask; keep the wallet's own mode
+    let mode = std::fs::metadata(src_path)
+        .map_err(|e| Error::Wallet(format!("stat {}: {}", path, e)))?
+        .permissions();
+    std::fs::set_permissions(&tmp, mode)
+        .map_err(|e| Error::Wallet(format!("chmod {}: {}", tmp.display(), e)))?;
+
     exchange(src_path, &tmp)?;
     std::fs::rename(&tmp, &backup)
         .map_err(|e| Error::Wallet(format!("rename old db to backup: {}", e)))?;
@@ -425,8 +432,12 @@ mod tests {
             (facts(&w).unwrap(), digest_db(w.db(), false).unwrap().0)
         };
 
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let report = compact(path_s, false).unwrap();
         assert!(report.backup.is_dir());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "compacted db keeps the wallet's mode");
         assert_eq!(report.pruned_nullifiers, 0);
         assert_eq!(report.facts, before.0);
 
