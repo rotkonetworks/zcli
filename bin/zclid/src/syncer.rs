@@ -1,8 +1,10 @@
 //! background sync worker — keeps wallet synced and monitors mempool
 
-use crate::SharedState;
+use crate::{proto, SharedState, MAX_PENDING_EVENTS};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use zecli::client::ZidecarClient;
+use zecli::store::WalletStore;
 use zecli::wallet::Wallet;
 
 /// Ceiling on the retry delay after failed syncs. A wallet whose stored actions
@@ -10,46 +12,47 @@ use zecli::wallet::Wallet;
 /// ceiling the daemon turns that into a continuous loop.
 const MAX_BACKOFF_SECS: u64 = 600;
 
+/// a `Sync` RPC waiting for the next pass to finish
+pub type SyncWaiter = oneshot::Sender<proto::SyncResponse>;
+
 pub struct Syncer {
     pub fvk: orchard::keys::FullViewingKey,
     pub endpoint: String,
     pub verify_endpoints: String,
     pub mainnet: bool,
-    pub wallet_path: String,
+    pub store: WalletStore,
     pub state: SharedState,
     pub sync_interval: u64,
     pub mempool_interval: u64,
+    pub requests: mpsc::Receiver<SyncWaiter>,
 }
 
 impl Syncer {
-    pub async fn run(&self) {
+    pub async fn run(mut self) {
         info!("starting initial sync...");
         // Initial sync BEFORE the mempool task: it is usually the long catch-up,
-        // and every mempool tick during it would only contend for the wallet
-        // lock it holds, against a wallet that isn't caught up anyway.
-        let first_ok = self.do_sync().await;
+        // and mempool spend detection against a wallet that isn't caught up is
+        // noise.
+        let first = self.do_sync().await;
 
         let state = self.state.clone();
         let endpoint = self.endpoint.clone();
-        let wallet_path = self.wallet_path.clone();
-        let interval = self.mempool_interval;
+        let store = self.store.clone();
+        let interval = self.mempool_interval.max(1);
 
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
-                scan_mempool(&endpoint, &wallet_path, &state).await;
+                scan_mempool(&endpoint, &store, &state).await;
             }
         });
 
         // A failed sync costs a full rescan of everything from the stored height,
         // which on a dense chain is minutes: retrying on the fixed interval hammers
-        // the server and holds the wallet lock almost continuously, which is how a
-        // wallet that cannot verify its saved actions commitment (a server that
-        // changed proof base, or a height/commitment pair knocked out of sync) ends
-        // up never syncing at all. Back off instead, and keep the first failure's
-        // message - it is the one that names the repair.
+        // the server. Back off instead, and keep the first failure's message - it
+        // is the one that names the repair.
         let base = self.sync_interval.max(1);
-        let mut failures: u32 = if first_ok { 0 } else { 1 };
+        let mut failures: u32 = if first.error.is_empty() { 0 } else { 1 };
 
         loop {
             let delay = retry_delay(base, failures);
@@ -59,53 +62,63 @@ impl Syncer {
                     failures, delay
                 );
             }
-            tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
+            let mut waiters = Vec::new();
+            tokio::select! {
+                _ = tokio::time::sleep(tokio::time::Duration::from_secs(delay)) => {}
+                Some(w) = self.requests.recv() => waiters.push(w),
+            }
+            while let Ok(w) = self.requests.try_recv() {
+                waiters.push(w);
+            }
 
-            if self.do_sync().await {
+            let res = self.do_sync().await;
+            if res.error.is_empty() {
                 failures = 0;
             } else {
                 failures += 1;
             }
+            for w in waiters {
+                let _ = w.send(res.clone());
+            }
         }
     }
 
-    /// One sync pass. Returns whether it completed - a failure is worth a delay,
-    /// not just a log line.
-    async fn do_sync(&self) -> bool {
+    /// One sync pass against the daemon's store.
+    async fn do_sync(&self) -> proto::SyncResponse {
         {
             self.state.write().await.syncing = true;
         }
 
-        let result = zecli::ops::sync::sync_with_fvk(
+        let result = zecli::ops::sync::sync_with_store(
+            &self.store,
             &self.fvk,
             &self.endpoint,
             &self.verify_endpoints,
             self.mainnet,
             true,
-            None,
-            None,
         )
         .await;
 
-        let ok = match result {
+        let (notes_found, error) = match result {
             Ok(found) => {
                 if found > 0 {
                     info!("sync: {} new notes", found);
                 }
-                true
+                (found, String::new())
             }
             Err(e) => {
                 warn!("sync failed: {}", e);
-                false
+                (0, e.to_string())
             }
         };
 
-        if let Ok(wallet) = Wallet::open(&self.wallet_path) {
-            let height = wallet.sync_height().unwrap_or(0);
+        let synced_to = self.store.snapshot().sync_height;
+        {
             let mut s = self.state.write().await;
-            s.synced_to = height;
+            s.synced_to = synced_to;
             s.syncing = false;
         }
+        tracing::debug!("wallet db opens so far: {}", Wallet::open_count());
 
         if let Ok(client) = ZidecarClient::connect(&self.endpoint).await {
             if let Ok((tip, _)) = client.get_tip().await {
@@ -113,11 +126,16 @@ impl Syncer {
             }
         }
 
-        ok
+        proto::SyncResponse {
+            notes_found,
+            synced_to,
+            error,
+        }
     }
 }
 
-async fn scan_mempool(endpoint: &str, wallet_path: &str, state: &SharedState) {
+/// Mempool spend detection against the published snapshot: no db access.
+async fn scan_mempool(endpoint: &str, store: &WalletStore, state: &SharedState) {
     let client = match ZidecarClient::connect(endpoint).await {
         Ok(c) => c,
         Err(_) => return,
@@ -129,23 +147,17 @@ async fn scan_mempool(endpoint: &str, wallet_path: &str, state: &SharedState) {
     };
 
     let total_actions: usize = blocks.iter().map(|b| b.actions.len()).sum();
-
-    let wallet = match Wallet::open(wallet_path) {
-        Ok(w) => w,
-        Err(_) => return,
-    };
-
-    let wallet_nfs: Vec<[u8; 32]> = wallet
-        .shielded_balance()
-        .map(|(_, notes)| notes.iter().map(|n| n.nullifier).collect())
-        .unwrap_or_default();
+    let snapshot = store.snapshot();
 
     let mut events = Vec::new();
-    for block in &blocks {
-        for action in &block.actions {
-            if wallet_nfs.contains(&action.nullifier) {
-                events.push(crate::proto::PendingEvent {
-                    kind: crate::proto::pending_event::Kind::Spend as i32,
+    'blocks: for block in &blocks {
+        for action in block.actions.iter().chain(block.ironwood_actions.iter()) {
+            if snapshot.nullifiers.contains(&action.nullifier) {
+                if events.len() >= MAX_PENDING_EVENTS {
+                    break 'blocks;
+                }
+                events.push(proto::PendingEvent {
+                    kind: proto::pending_event::Kind::Spend as i32,
                     value_zat: 0,
                     txid: block.hash.clone(),
                     nullifier: action.nullifier.to_vec(),

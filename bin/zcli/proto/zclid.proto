@@ -30,6 +30,12 @@ service WalletDaemon {
     // recent transaction history
     rpc GetHistory(HistoryRequest) returns (HistoryResponse);
 
+    // every received note, spent ones included (spent flag set)
+    rpc ListReceivedNotes(Empty) returns (NoteList);
+
+    // run a sync pass now (or join the one in progress) and wait for it
+    rpc Sync(SyncRequest) returns (SyncResponse);
+
     // ── transaction building (both modes) ──
 
     // build unsigned transaction from intent
@@ -95,6 +101,9 @@ message WalletNote {
     uint64 position = 7;
     bytes txid = 8;
     string memo = 9;
+    // "orchard" or "ironwood"
+    string pool = 10;
+    bool spent = 11;
 }
 
 message NoteList {
@@ -112,6 +121,17 @@ message DaemonStatus {
     uint64 started_at = 6;
     string endpoint = 7;
     CustodyMode custody_mode = 8;
+    // wallet db this daemon owns; clients only route to a daemon serving theirs
+    string wallet_path = 9;
+}
+
+message SyncRequest {}
+
+message SyncResponse {
+    uint32 notes_found = 1;
+    uint32 synced_to = 2;
+    // empty on success
+    string error = 3;
 }
 
 // ── mempool ──

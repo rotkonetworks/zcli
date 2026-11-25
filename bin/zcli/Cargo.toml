@@ -25,6 +25,8 @@ cli = [
     "dep:tokio",
     "dep:reqwest",
     "dep:tonic",
+    "dep:tower",
+    "dep:libc",
     "dep:prost",
     "dep:rpassword",
     "dep:is-terminal",
@@ -145,7 +147,9 @@ ssh-key = { version = "0.6", features = ["encryption", "ed25519"], optional = tr
 tokio = { version = "1", features = ["full"], optional = true }
 prost = { version = "0.12", optional = true }
 reqwest = { version = "0.12", features = ["rustls-tls", "http2"], default-features = false, optional = true }
-tonic = { version = "0.11", default-features = false, features = ["codegen", "prost"], optional = true }
+tonic = { version = "0.11", default-features = false, features = ["codegen", "prost", "transport"], optional = true }
+tower = { version = "0.4", optional = true }
+libc = { version = "0.2", optional = true }
 rpassword = { version = "7", optional = true }
 is-terminal = { version = "0.4", optional = true }
 indicatif = { version = "0.17", optional = true }

@@ -185,6 +185,21 @@ pub fn load_ssh_mnemonic_seed(path: &str) -> Result<WalletSeed, Error> {
     load_mnemonic_seed(&phrase)
 }
 
+/// Load the seed of an ssh-key wallet with the derivation its marker names
+/// (resolving and persisting the marker on first use). zcli and zclid both
+/// go through this, so they can never derive different keys for one wallet.
+#[cfg(feature = "cli")]
+pub fn load_ssh_wallet_seed(
+    identity_path: &str,
+    marker_path: &str,
+    wallet_db_path: &str,
+) -> Result<WalletSeed, Error> {
+    match resolve_ssh_derivation(marker_path, wallet_db_path)? {
+        SshDerivation::Legacy => load_ssh_seed(identity_path),
+        SshDerivation::MnemonicV1 => load_ssh_mnemonic_seed(identity_path),
+    }
+}
+
 /// which seed derivation an ssh-key wallet uses
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

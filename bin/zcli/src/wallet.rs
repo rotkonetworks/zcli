@@ -32,6 +32,19 @@ const FVK_KEY: &[u8] = b"full_viewing_key";
 const OPEN_LOCK_ATTEMPTS: u32 = 10;
 const OPEN_LOCK_BACKOFF_MS: u64 = 200;
 
+/// sled's page cache defaults to 1 GiB; the wallet's live data is a few MB
+const SLED_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+static OPEN_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// a zclid socket sits beside the wallet db it serves
+fn daemon_socket_present(wallet_path: &str) -> bool {
+    std::path::Path::new(wallet_path)
+        .parent()
+        .map(|d| d.join("zclid.sock").exists())
+        .unwrap_or(false)
+}
+
 /// Sleep between lock retries without starving an async runtime.
 ///
 /// `Wallet::open` is sync but is called from async handlers (zclid gRPC, the
@@ -265,12 +278,30 @@ impl Wallet {
     }
 
     /// sled holds an exclusive lock on the db directory, so only one process can
-    /// have the wallet open at a time. With `zclid` running as a daemon, a peer
-    /// holds that lock for seconds at a time (every sync interval, plus the
-    /// whole catch-up run), so wait for it instead of failing the command.
-    /// ~11s of backoff covers a peer's sync window without hiding a real
-    /// timeout — matches the retry that `quic.rs` used to do by hand.
+    /// have the wallet open at a time. zclid now holds that lock for its whole
+    /// lifetime, so when its socket is present a lock failure is reported at
+    /// once instead of after the retry budget. Without a daemon, a peer `zcli`
+    /// holding the lock briefly is waited for (~11s of backoff).
     pub fn open(path: &str) -> Result<Self, Error> {
+        match Self::try_open(path) {
+            Err(Error::Wallet(msg)) if msg.contains("could not acquire lock") => {
+                if daemon_socket_present(path) {
+                    return Err(Error::Wallet(format!(
+                        "wallet db {} is held by zclid; this command is not routed through \
+                         the daemon yet. Stop it first (systemctl --user stop zclid), or use \
+                         a daemon-routed command (balance, notes, sync, send)",
+                        path
+                    )));
+                }
+                Self::open_waiting(path)
+            }
+            other => other,
+        }
+    }
+
+    /// open with the lock-retry budget and no daemon short-circuit; for the
+    /// daemon's own single open, which must outwait a `zcli` finishing up
+    pub fn open_waiting(path: &str) -> Result<Self, Error> {
         let mut last: Option<Error> = None;
         for attempt in 0..OPEN_LOCK_ATTEMPTS {
             match Self::try_open(path) {
@@ -292,7 +323,11 @@ impl Wallet {
     /// single attempt — no lock retry. Callers that want to report a peer
     /// holding the wallet immediately (or measure it) use this.
     pub fn try_open(path: &str) -> Result<Self, Error> {
-        let db = sled::open(path)
+        OPEN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let db = sled::Config::new()
+            .path(path)
+            .cache_capacity(SLED_CACHE_BYTES)
+            .open()
             .map_err(|e| Error::Wallet(format!("cannot open wallet db at {}: {}", path, e)))?;
         // migrate: remove stale keys from pre-0.5.3 when FVK was stored in main wallet
         // only clean up the main wallet (not the watch wallet)
@@ -301,6 +336,26 @@ impl Wallet {
             let _ = db.remove(b"full_viewing_key");
         }
         Ok(Self { db })
+    }
+
+    /// how many times this process has opened a wallet db
+    pub fn open_count() -> u64 {
+        OPEN_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// the raw sled handle, for whole-db tooling (compaction)
+    pub(crate) fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// zclid's local socket: `<zcli dir>/zclid.sock`
+    pub fn daemon_socket_path() -> String {
+        format!("{}/zclid.sock", zcli_dir())
+    }
+
+    /// zclid's bearer token: `<zcli dir>/zclid.token`
+    pub fn daemon_token_path() -> String {
+        format!("{}/zclid.token", zcli_dir())
     }
 
     /// default wallet path based on mode:
@@ -414,6 +469,16 @@ impl Wallet {
             .ok_or_else(|| Error::Wallet("note not found".into()))?;
         serde_json::from_slice(&value)
             .map_err(|e| Error::Wallet(format!("deserialize note: {}", e)))
+    }
+
+    /// whether a note with this nullifier is stored
+    pub fn has_note(&self, nullifier: &[u8; 32]) -> Result<bool, Error> {
+        let tree = self
+            .db
+            .open_tree(NOTES_TREE)
+            .map_err(|e| Error::Wallet(format!("open notes tree: {}", e)))?;
+        tree.contains_key(&nullifier[..])
+            .map_err(|e| Error::Wallet(format!("read note: {}", e)))
     }
 
     /// mark a nullifier as spent

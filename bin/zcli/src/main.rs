@@ -12,7 +12,7 @@ use zecli::{address, client, frost_qr, key, notes_export, ops, quic, wallet, wit
 
 use cli::{
     Cli, Command, InitAction, MerchantAction, MultisigAction, PokerAction, ServiceAction,
-    SignerAction, TxAction, ViewAction,
+    SignerAction, TxAction, ViewAction, WalletAction,
 };
 use zecli::error::Error;
 
@@ -57,7 +57,10 @@ async fn run(cli: &Cli) -> Result<(), Error> {
                         cmd_receive(cli, mainnet, *ephemeral)
                     }
                 }
-                ViewAction::Notes => cmd_notes(cli),
+                ViewAction::Notes => match daemon(cli).await {
+                    Some(c) => cmd_notes_daemon(cli, c).await,
+                    None => cmd_notes(cli),
+                },
                 ViewAction::History => cmd_history(cli),
                 ViewAction::Export => {
                     if cli.watch {
@@ -204,6 +207,11 @@ async fn run(cli: &Cli) -> Result<(), Error> {
                 }
                 cmd_sync(cli, mainnet, from, *position).await
             }
+        },
+        Command::Wallet { action } => match action {
+            WalletAction::Compact {
+                prune_foreign_nullifiers,
+            } => cmd_wallet_compact(cli, *prune_foreign_nullifiers).await,
         },
         Command::Service { action } => match action {
             ServiceAction::Merchant { action } => cmd_merchant(cli, mainnet, action).await,
@@ -365,8 +373,115 @@ fn cmd_receive(cli: &Cli, mainnet: bool, ephemeral: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// The running zclid that owns this wallet's db, probed once per process.
+/// Watch-only wallets live in another db, so they never route.
+async fn daemon(cli: &Cli) -> Option<zecli::daemon::Client> {
+    static DAEMON: tokio::sync::OnceCell<Option<zecli::daemon::Client>> =
+        tokio::sync::OnceCell::const_new();
+    if cli.watch {
+        return None;
+    }
+    DAEMON
+        .get_or_init(|| async { zecli::daemon::local().await })
+        .await
+        .clone()
+}
+
+fn note_from_daemon(n: zecli::daemon::proto::WalletNote) -> (wallet::WalletNote, bool) {
+    let arr = |v: &[u8]| <[u8; 32]>::try_from(v).unwrap_or([0; 32]);
+    (
+        wallet::WalletNote {
+            value: n.value,
+            nullifier: arr(&n.nullifier),
+            cmx: arr(&n.cmx),
+            block_height: n.height,
+            is_change: n.is_change,
+            recipient: Vec::new(),
+            rho: [0; 32],
+            rseed: [0; 32],
+            position: n.position,
+            txid: n.txid,
+            memo: (!n.memo.is_empty()).then_some(n.memo),
+            pool: if n.pool == "ironwood" {
+                wallet::Pool::Ironwood
+            } else {
+                wallet::Pool::Orchard
+            },
+        },
+        n.spent,
+    )
+}
+
+async fn cmd_wallet_compact(cli: &Cli, prune: bool) -> Result<(), Error> {
+    let path = wallet::Wallet::default_path();
+    let report = tokio::task::spawn_blocking(move || zecli::compact::compact(&path, prune))
+        .await
+        .map_err(|e| Error::Other(format!("compaction task: {}", e)))??;
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "bytes_before": report.bytes_before,
+                "bytes_after": report.bytes_after,
+                "backup": report.backup.display().to_string(),
+                "pruned_nullifiers": report.pruned_nullifiers,
+                "sync_height": report.facts.sync_height,
+                "balance_zat": report.facts.balance,
+                "unspent_notes": report.facts.unspent.len(),
+                "received_notes": report.facts.received,
+                "trees": report.trees.iter().map(|t| serde_json::json!({
+                    "name": t.name, "entries": t.entries, "hash": hex::encode(t.hash),
+                })).collect::<Vec<_>>(),
+            })
+        );
+    } else {
+        for t in &report.trees {
+            println!("  {:<24} {:>10} entries  {}", t.name, t.entries, hex::encode(&t.hash[..8]));
+        }
+        println!(
+            "verified: sync height {}, {} unspent / {} received notes, balance {} zat",
+            report.facts.sync_height,
+            report.facts.unspent.len(),
+            report.facts.received,
+            report.facts.balance
+        );
+        if report.pruned_nullifiers > 0 {
+            println!("pruned {} foreign nullifiers", report.pruned_nullifiers);
+        }
+        println!(
+            "size: {} -> {} bytes; old db kept at {}",
+            report.bytes_before,
+            report.bytes_after,
+            report.backup.display()
+        );
+    }
+    Ok(())
+}
+
 async fn cmd_balance(cli: &Cli, mainnet: bool) -> Result<(), Error> {
-    let bal = if cli.watch {
+    let bal = if let Some(mut c) = daemon(cli).await {
+        let notes = c
+            .get_notes(zecli::daemon::proto::Empty {})
+            .await
+            .map_err(zecli::daemon::status_err)?
+            .into_inner()
+            .notes;
+        let shielded: u64 = notes.iter().map(|n| n.value).sum();
+        let ironwood: u64 = notes
+            .iter()
+            .filter(|n| n.pool == "ironwood")
+            .map(|n| n.value)
+            .sum();
+        let seed = load_seed(cli)?;
+        let transparent =
+            ops::balance::transparent_balance(&seed, &cli.endpoint, mainnet).await?;
+        ops::balance::Balance {
+            transparent,
+            shielded,
+            total: transparent + shielded,
+            ironwood,
+        }
+    } else if cli.watch {
         // watch-only: shielded balance only (from local wallet db)
         let wallet = wallet::Wallet::open(&wallet::Wallet::default_path())?;
         let (shielded, notes) = wallet.shielded_balance()?;
@@ -420,6 +535,10 @@ async fn cmd_balance(cli: &Cli, mainnet: bool) -> Result<(), Error> {
 
 /// Auto-sync if wallet has never been synced. For view commands.
 async fn ensure_synced(cli: &Cli, mainnet: bool) -> Result<(), Error> {
+    // a running daemon keeps the wallet synced
+    if daemon(cli).await.is_some() {
+        return Ok(());
+    }
     let wallet = wallet::Wallet::open(&wallet::Wallet::default_path())?;
     let height = wallet.sync_height()?;
     let birth = wallet.birth_height()?;
@@ -482,6 +601,30 @@ async fn cmd_sync(
     from: Option<u32>,
     position: Option<u64>,
 ) -> Result<(), Error> {
+    if from.is_none() && position.is_none() {
+        if let Some(mut c) = daemon(cli).await {
+            let res = c
+                .sync(zecli::daemon::proto::SyncRequest {})
+                .await
+                .map_err(zecli::daemon::status_err)?
+                .into_inner();
+            if !res.error.is_empty() {
+                return Err(Error::Other(format!("zclid sync failed: {}", res.error)));
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "notes_found": res.notes_found, "synced_to": res.synced_to })
+                );
+            } else {
+                eprintln!(
+                    "synced to {} via zclid - {} new notes found",
+                    res.synced_to, res.notes_found
+                );
+            }
+            return Ok(());
+        }
+    }
     let found = if cli.watch {
         let fvk = load_fvk(cli, mainnet)?;
         ops::sync::sync_with_fvk(
@@ -855,13 +998,37 @@ fn parse_frontier_size(data: &[u8]) -> Result<u64, Error> {
 
 fn cmd_notes(cli: &Cli) -> Result<(), Error> {
     let wallet = wallet::Wallet::open(&wallet::Wallet::default_path())?;
-    let notes = wallet.all_received_notes()?;
+    let notes: Vec<_> = wallet
+        .all_received_notes()?
+        .into_iter()
+        .map(|n| {
+            let spent = wallet.is_spent(&n.nullifier).unwrap_or(false);
+            (n, spent)
+        })
+        .collect();
+    print_notes(cli, &notes)
+}
+
+async fn cmd_notes_daemon(cli: &Cli, mut c: zecli::daemon::Client) -> Result<(), Error> {
+    let notes: Vec<_> = c
+        .list_received_notes(zecli::daemon::proto::Empty {})
+        .await
+        .map_err(zecli::daemon::status_err)?
+        .into_inner()
+        .notes
+        .into_iter()
+        .map(note_from_daemon)
+        .collect();
+    print_notes(cli, &notes)
+}
+
+fn print_notes(cli: &Cli, notes: &[(wallet::WalletNote, bool)]) -> Result<(), Error> {
 
     if cli.json {
         let json: Vec<_> = notes
             .iter()
-            .map(|n| {
-                let spent = wallet.is_spent(&n.nullifier).unwrap_or(false);
+            .map(|(n, spent)| {
+                let spent = *spent;
                 let mut obj = serde_json::json!({
                     "zat": n.value,
                     "zec": format!("{:.8}", n.value as f64 / 1e8),
@@ -896,8 +1063,8 @@ fn cmd_notes(cli: &Cli) -> Result<(), Error> {
             "{:<10} {:>14} {:>9} {:>7} memo",
             "height", "ZEC", "pool", "spent"
         );
-        for n in &notes {
-            let spent = wallet.is_spent(&n.nullifier).unwrap_or(false);
+        for (n, spent) in notes {
+            let spent = *spent;
             let memo = n.memo.as_deref().unwrap_or("");
             let pool = match n.pool {
                 wallet::Pool::Orchard => "orchard",
@@ -2337,13 +2504,11 @@ fn load_seed(cli: &Cli) -> Result<key::WalletSeed, Error> {
             let phrase = key::decrypt_age_file(path, &cli.identity_path())?;
             key::load_mnemonic_seed(&phrase)
         }
-        None => match key::resolve_ssh_derivation(
+        None => key::load_ssh_wallet_seed(
+            &cli.identity_path(),
             &wallet::Wallet::derivation_marker_path(),
             &wallet::Wallet::spending_path(),
-        )? {
-            key::SshDerivation::Legacy => key::load_ssh_seed(&cli.identity_path()),
-            key::SshDerivation::MnemonicV1 => key::load_ssh_mnemonic_seed(&cli.identity_path()),
-        },
+        ),
     }
 }
 

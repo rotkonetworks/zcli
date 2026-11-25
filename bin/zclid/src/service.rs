@@ -1,10 +1,13 @@
 //! grpc service — wallet queries, tx building, signing
 
 use crate::proto::{self, wallet_daemon_server::WalletDaemon};
-use crate::SharedState;
+use crate::syncer::SyncWaiter;
+use crate::{SharedState, MAX_PREPARED_TXS};
 use orchard::keys::FullViewingKey;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
+use zecli::store::WalletStore;
 
 /// ZIP-317 fee constants (mirrored from zecli::ops::send)
 const MARGINAL_FEE: u64 = 5_000;
@@ -13,7 +16,8 @@ const MIN_ORCHARD_ACTIONS: usize = 2;
 
 pub struct WalletDaemonService {
     pub state: SharedState,
-    pub wallet_path: String,
+    pub store: WalletStore,
+    pub sync_requests: mpsc::Sender<SyncWaiter>,
     pub endpoint: String,
     pub fvk: FullViewingKey,
     pub spending_key: Option<Arc<orchard::keys::SpendingKey>>,
@@ -99,7 +103,7 @@ fn validate_intent(intent: &proto::TransactionIntent) -> Result<(), Status> {
 /// needed to construct a transaction
 #[allow(clippy::result_large_err)] // tonic::Status is the idiomatic error; worth the size
 async fn prepare_spend(
-    wallet_path: &str,
+    store: &WalletStore,
     endpoint: &str,
     fvk: &FullViewingKey,
     mainnet: bool,
@@ -110,13 +114,10 @@ async fn prepare_spend(
     let n_t_outputs = if is_transparent { 1 } else { 0 };
     let n_z_outputs = if is_transparent { 0 } else { 1 };
 
-    // open wallet and select notes
+    // select notes from the published snapshot; frontier from the store
     let (selected, cached_frontier, sync_height) = {
-        let wallet = zecli::wallet::Wallet::open(wallet_path)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let (balance, notes) = wallet
-            .shielded_balance()
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let snapshot = store.snapshot();
+        let (balance, notes) = (snapshot.balance, &snapshot.notes);
 
         let est_fee = compute_fee(1, n_z_outputs, n_t_outputs, true);
         let needed = intent.amount_zat + est_fee;
@@ -127,12 +128,11 @@ async fn prepare_spend(
             )));
         }
 
-        let frontier = wallet
-            .tree_frontier(zecli::wallet::Pool::Orchard)
-            .ok()
-            .flatten();
-        let sh = wallet.sync_height().unwrap_or(0);
-        let sel = select_notes(&notes, needed, pending_nfs)?;
+        let sel = select_notes(notes, needed, pending_nfs)?;
+        let (frontier, sh) = store
+            .frontier(zecli::wallet::Pool::Orchard)
+            .await
+            .unwrap_or((None, 0));
         (sel, frontier, sh)
     };
 
@@ -270,11 +270,8 @@ impl WalletDaemon for WalletDaemonService {
         &self,
         _req: Request<proto::Empty>,
     ) -> Result<Response<proto::Balance>, Status> {
-        let wallet = zecli::wallet::Wallet::open(&self.wallet_path)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let (balance, notes) = wallet
-            .shielded_balance()
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let snapshot = self.store.snapshot();
+        let (balance, notes) = (snapshot.balance, &snapshot.notes);
 
         let state = self.state.read().await;
         let pending_incoming: u64 = state
@@ -303,11 +300,7 @@ impl WalletDaemon for WalletDaemonService {
         &self,
         _req: Request<proto::Empty>,
     ) -> Result<Response<proto::NoteList>, Status> {
-        let wallet = zecli::wallet::Wallet::open(&self.wallet_path)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let (_, notes) = wallet
-            .shielded_balance()
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let notes = self.store.snapshot().notes.clone();
 
         let state = self.state.read().await;
         let pending_nfs: Vec<[u8; 32]> = state
@@ -329,10 +322,54 @@ impl WalletDaemon for WalletDaemonService {
                 position: n.position,
                 txid: n.txid,
                 memo: n.memo.unwrap_or_default(),
+                pool: n.pool.name().to_string(),
+                spent: false,
             })
             .collect();
 
         Ok(Response::new(proto::NoteList { notes: proto_notes }))
+    }
+
+    async fn list_received_notes(
+        &self,
+        _req: Request<proto::Empty>,
+    ) -> Result<Response<proto::NoteList>, Status> {
+        let notes = self
+            .store
+            .all_received_notes()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let notes = notes
+            .into_iter()
+            .map(|(n, spent)| proto::WalletNote {
+                value: n.value,
+                nullifier: n.nullifier.to_vec(),
+                cmx: n.cmx.to_vec(),
+                height: n.block_height,
+                is_change: n.is_change,
+                spend_pending: false,
+                position: n.position,
+                txid: n.txid,
+                memo: n.memo.unwrap_or_default(),
+                pool: n.pool.name().to_string(),
+                spent,
+            })
+            .collect();
+        Ok(Response::new(proto::NoteList { notes }))
+    }
+
+    async fn sync(
+        &self,
+        _req: Request<proto::SyncRequest>,
+    ) -> Result<Response<proto::SyncResponse>, Status> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.sync_requests
+            .try_send(tx)
+            .map_err(|_| Status::resource_exhausted("too many sync requests queued"))?;
+        let res = rx
+            .await
+            .map_err(|_| Status::unavailable("syncer stopped"))?;
+        Ok(Response::new(res))
     }
 
     async fn get_status(
@@ -349,6 +386,7 @@ impl WalletDaemon for WalletDaemonService {
             started_at: state.started_at,
             endpoint: state.endpoint.clone(),
             custody_mode: self.custody_mode() as i32,
+            wallet_path: self.store.path().to_string(),
         }))
     }
 
@@ -389,7 +427,7 @@ impl WalletDaemon for WalletDaemonService {
         };
 
         let prepared = prepare_spend(
-            &self.wallet_path,
+            &self.store,
             &self.endpoint,
             &self.fvk,
             self.mainnet,
@@ -437,6 +475,11 @@ impl WalletDaemon for WalletDaemonService {
         {
             let mut state = self.state.write().await;
             state.gc_prepared_txs();
+            if state.prepared_txs.len() >= MAX_PREPARED_TXS {
+                return Err(Status::resource_exhausted(
+                    "too many prepared transactions awaiting signatures",
+                ));
+            }
             state.prepared_txs.insert(
                 tx_id,
                 crate::PreparedTxEntry {
@@ -480,7 +523,7 @@ impl WalletDaemon for WalletDaemonService {
         };
 
         let prepared = prepare_spend(
-            &self.wallet_path,
+            &self.store,
             &self.endpoint,
             &self.fvk,
             self.mainnet,

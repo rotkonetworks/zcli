@@ -8,6 +8,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &["proto/zidecar.proto", "proto/lightwalletd.proto"],
                 &["proto"],
             )?;
+        // zclid's API: server half for zclid, client half for zcli
+        tonic_build::configure().compile(&["proto/zclid.proto"], &["proto"])?;
     }
     Ok(())
 }

@@ -34,6 +34,12 @@ pub mod quic;
 #[cfg(feature = "cli")]
 pub mod rendezvous;
 #[cfg(feature = "cli")]
+pub mod store;
+#[cfg(feature = "cli")]
+pub mod compact;
+#[cfg(feature = "cli")]
+pub mod daemon;
+#[cfg(feature = "cli")]
 pub mod wallet;
 #[cfg(feature = "cli")]
 pub mod witness;

@@ -177,6 +177,27 @@ pub enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+
+    /// Wallet database maintenance
+    Wallet {
+        #[command(subcommand)]
+        action: WalletAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum WalletAction {
+    /// rewrite the wallet db into a fresh one, verify it, swap it in
+    ///
+    /// sled never returns log space, so the db grows without bound. The old
+    /// db is kept beside it as wallet.bak-compact-<UTC>. Refuses to run while
+    /// zclid (or any other process) holds the wallet.
+    Compact {
+        /// also drop stored nullifiers that belong to none of our notes
+        /// (older syncs stored every nullifier seen on chain)
+        #[arg(long)]
+        prune_foreign_nullifiers: bool,
+    },
 }
 
 #[derive(Subcommand)]

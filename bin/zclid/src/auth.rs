@@ -1,8 +1,9 @@
-//! bearer token auth for tcp listener
+//! bearer token auth
 //!
-//! generates a random token on first run, saves to ~/.zcli/zclid.token.
-//! tcp requests must include `authorization: bearer <token>`.
-//! unix socket requests bypass auth entirely.
+//! generates a random token on first run, saves to ~/.zcli/zclid.token (0600).
+//! tcp: every request must include `authorization: Bearer <token>`.
+//! unix socket: peers must run as our uid (checked at accept), and the
+//! spend-capable methods ([`SPEND_METHODS`]) need the token as well.
 
 use std::path::Path;
 use std::{
@@ -21,10 +22,23 @@ use tracing::warn;
 
 const TOKEN_LEN: usize = 32; // 256 bits
 
+/// methods that move funds or reveal what would be spent
+pub const SPEND_METHODS: &[&str] = &[
+    "/zclid.v1.WalletDaemon/SignAndSend",
+    "/zclid.v1.WalletDaemon/SubmitSigned",
+    "/zclid.v1.WalletDaemon/SendRawTransaction",
+    "/zclid.v1.WalletDaemon/PrepareTransaction",
+];
+
 /// load or generate the auth token
 pub fn load_or_generate_token(path: &str) -> anyhow::Result<String> {
     let p = Path::new(path);
     if p.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+        }
         let token = std::fs::read_to_string(p)?.trim().to_string();
         if token.len() >= 32 {
             return Ok(token);
@@ -65,13 +79,24 @@ pub fn load_or_generate_token(path: &str) -> anyhow::Result<String> {
 #[derive(Clone)]
 pub struct AuthLayer {
     expected_bytes: Vec<u8>,
+    only: Option<&'static [&'static str]>,
 }
 
 impl AuthLayer {
+    /// token required on every method
     pub fn new(token: String) -> Self {
         let expected = format!("Bearer {}", token);
         Self {
             expected_bytes: expected.into_bytes(),
+            only: None,
+        }
+    }
+
+    /// token required only on the listed method paths
+    pub fn for_methods(token: String, methods: &'static [&'static str]) -> Self {
+        Self {
+            only: Some(methods),
+            ..Self::new(token)
         }
     }
 }
@@ -83,6 +108,7 @@ impl<S> Layer<S> for AuthLayer {
         AuthService {
             inner,
             expected_bytes: self.expected_bytes.clone(),
+            only: self.only,
             failure_count: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -92,6 +118,7 @@ impl<S> Layer<S> for AuthLayer {
 pub struct AuthService<S> {
     inner: S,
     expected_bytes: Vec<u8>,
+    only: Option<&'static [&'static str]>,
     failure_count: Arc<AtomicU64>,
 }
 
@@ -114,6 +141,13 @@ where
     }
 
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
+        if let Some(methods) = self.only {
+            if !methods.contains(&req.uri().path()) {
+                let mut inner = self.inner.clone();
+                std::mem::swap(&mut self.inner, &mut inner);
+                return Box::pin(inner.call(req));
+            }
+        }
         let provided = req
             .headers()
             .get("authorization")
@@ -148,5 +182,14 @@ where
         let mut inner = self.inner.clone();
         std::mem::swap(&mut self.inner, &mut inner);
         Box::pin(inner.call(req))
+    }
+}
+
+/// accept only unix-socket peers running as our own uid
+#[cfg(unix)]
+pub fn peer_is_us(stream: &tokio::net::UnixStream) -> bool {
+    match stream.peer_cred() {
+        Ok(cred) => cred.uid() == unsafe { libc::getuid() },
+        Err(_) => false,
     }
 }

@@ -20,13 +20,7 @@ pub async fn get_balance(
     endpoint: &str,
     mainnet: bool,
 ) -> Result<Balance, Error> {
-    let taddr = address::transparent_address(seed, mainnet)?;
-
-    let client = ZidecarClient::connect(endpoint).await?;
-
-    // transparent balance from UTXOs
-    let utxos = client.get_address_utxos(vec![taddr]).await?;
-    let transparent: u64 = utxos.iter().map(|u| u.value_zat).sum();
+    let transparent = transparent_balance(seed, endpoint, mainnet).await?;
 
     // shielded balance from local wallet
     let wallet = Wallet::open(&Wallet::default_path())?;
@@ -43,4 +37,16 @@ pub async fn get_balance(
         total: transparent + shielded,
         ironwood,
     })
+}
+
+/// transparent balance from the UTXOs of this wallet's first t-address
+pub async fn transparent_balance(
+    seed: &WalletSeed,
+    endpoint: &str,
+    mainnet: bool,
+) -> Result<u64, Error> {
+    let taddr = address::transparent_address(seed, mainnet)?;
+    let client = ZidecarClient::connect(endpoint).await?;
+    let utxos = client.get_address_utxos(vec![taddr]).await?;
+    Ok(utxos.iter().map(|u| u.value_zat).sum())
 }

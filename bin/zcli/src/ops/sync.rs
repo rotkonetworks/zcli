@@ -10,7 +10,8 @@ use zcash_note_encryption::{
 use crate::client::{LightwalletdClient, ZidecarClient};
 use crate::error::Error;
 use crate::key::WalletSeed;
-use crate::wallet::{Wallet, WalletNote};
+use crate::store::{ScanBatch, WalletStore};
+use crate::wallet::{Pool, Wallet, WalletNote};
 
 const BATCH_SIZE_MIN: u32 = 500;
 /// Floor when a batch keeps timing out. The sapling-sandblast region (~1.72M)
@@ -224,7 +225,9 @@ pub async fn sync_with_fvk(
     from: Option<u32>,
     from_position: Option<u64>,
 ) -> Result<u32, Error> {
+    let store = WalletStore::open(&Wallet::default_path()).await?;
     sync_inner(
+        &store,
         fvk,
         endpoint,
         verify_endpoints,
@@ -251,7 +254,9 @@ pub async fn sync(
     let sk = SpendingKey::from_zip32_seed(seed.as_bytes(), coin_type, zip32::AccountId::ZERO)
         .map_err(|_| Error::Wallet("failed to derive spending key".into()))?;
     let fvk = FullViewingKey::from(&sk);
+    let store = WalletStore::open(&Wallet::default_path()).await?;
     sync_inner(
+        &store,
         &fvk,
         endpoint,
         verify_endpoints,
@@ -263,7 +268,21 @@ pub async fn sync(
     .await
 }
 
+/// sync against an already-open store (zclid: the daemon's single handle)
+pub async fn sync_with_store(
+    store: &WalletStore,
+    fvk: &FullViewingKey,
+    endpoint: &str,
+    verify_endpoints: &str,
+    mainnet: bool,
+    json: bool,
+) -> Result<u32, Error> {
+    sync_inner(store, fvk, endpoint, verify_endpoints, mainnet, json, None, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn sync_inner(
+    store: &WalletStore,
     fvk: &FullViewingKey,
     endpoint: &str,
     verify_endpoints: &str,
@@ -282,9 +301,8 @@ async fn sync_inner(
     let ivk_int = fvk.to_ivk(Scope::Internal).prepare();
 
     let client = ZidecarClient::connect(endpoint).await?;
-    let wallet = Wallet::open(&Wallet::default_path())?;
-
-    let stored_height = wallet.sync_height()?;
+    let start_state = store.start_state().await?;
+    let stored_height = start_state.sync_height;
 
     let start = if let Some(h) = from {
         // --from H means "tree state is known at H", so scan from H+1
@@ -296,7 +314,7 @@ async fn sync_inner(
             (stored_height + 1).max(activation)
         } else {
             // Never synced — use birth height if set, else activation
-            let bh = wallet.birth_height()?;
+            let bh = start_state.birth_height;
             if bh > activation {
                 bh
             } else {
@@ -357,14 +375,14 @@ async fn sync_inner(
     let mut batch_size = BATCH_SIZE_MIN; // adaptive: grows for sparse blocks, shrinks for dense
                                          // global position counter - tracks every orchard action from activation
     let mut position_counter = if let Some(pos) = from_position {
-        wallet.set_orchard_position(pos)?;
+        store.set_orchard_position(pos).await?;
         pos
     } else {
         // A scan from activation rebuilds the tree from empty, so a stored
         // position (from an earlier sync to a later height) would offset every
         // note it finds. Only `start > activation` resumes a stored tree.
         let stored = if start > activation {
-            wallet.orchard_position()?
+            start_state.orchard_position
         } else {
             0
         };
@@ -381,7 +399,7 @@ async fn sync_inner(
                     pos
                 );
             }
-            wallet.set_orchard_position(pos)?;
+            store.set_orchard_position(pos).await?;
             pos
         } else {
             stored
@@ -394,7 +412,7 @@ async fn sync_inner(
     let mut ironwood_position = {
         // same reasoning as the orchard counter: from activation, start empty
         let stored = if start > activation {
-            wallet.ironwood_position()?
+            start_state.ironwood_position
         } else {
             0
         };
@@ -420,7 +438,7 @@ async fn sync_inner(
                     if !json && pos > 0 {
                         eprintln!("initial ironwood position from tree state: {}", pos);
                     }
-                    wallet.set_ironwood_position(pos)?;
+                    store.set_ironwood_position(pos).await?;
                     pos
                 }
                 // Empty tree (pre-activation) → 0 is correct. A failed query is
@@ -696,42 +714,39 @@ async fn sync_inner(
         )));
     }
 
-    // every block arrived; persist notes to wallet
-    for note in &pending_notes {
-        wallet.insert_note(note)?;
-    }
-    for nf in &seen_nullifiers {
-        wallet.mark_spent(nf).ok();
-    }
-    wallet.commit_sync_point(tip, position_counter, ironwood_position)?;
-
-    // cache tree frontier at sync height for fast witness building (no binary search).
-    // BOTH pools: the two trees are separate, and a witness for an ironwood note
-    // replayed from the orchard frontier would produce a wrong anchor.
+    // Cache the tree frontier at the sync height for fast witness building
+    // (no binary search). BOTH pools: the two trees are separate, and a
+    // witness for an ironwood note replayed from the orchard frontier would
+    // produce a wrong anchor. Fetched first so the commit below is one store
+    // command; a failed fetch only loses the cache, as before.
+    let mut frontiers = Vec::with_capacity(2);
     match client.get_tree_state(tip).await {
-        Ok((tree_hex, _)) => {
-            if let Err(e) = wallet.set_tree_frontier(crate::wallet::Pool::Orchard, &tree_hex, tip) {
-                eprintln!("warning: failed to cache orchard tree frontier: {}", e);
-            }
-        }
+        Ok((tree_hex, _)) => frontiers.push((Pool::Orchard, tree_hex)),
         Err(e) => eprintln!("warning: failed to fetch tree state for caching: {}", e),
     }
     match client.get_ironwood_tree_state(tip).await {
         // An empty ironwood frontier means the pool is not active yet (or the
         // server predates it). Caching "" would look like a size-0 tree at this
         // height and mis-place every later position, so store nothing.
-        Ok((tree_hex, _)) if !tree_hex.is_empty() => {
-            if let Err(e) = wallet.set_tree_frontier(crate::wallet::Pool::Ironwood, &tree_hex, tip)
-            {
-                eprintln!("warning: failed to cache ironwood tree frontier: {}", e);
-            }
-        }
+        Ok((tree_hex, _)) if !tree_hex.is_empty() => frontiers.push((Pool::Ironwood, tree_hex)),
         Ok(_) => {}
         Err(e) => eprintln!(
             "warning: failed to fetch ironwood tree state for caching: {}",
             e
         ),
     }
+
+    // every block arrived; persist notes, spends, sync point and frontiers
+    let snapshot = store
+        .commit(ScanBatch {
+            notes: pending_notes,
+            spent: seen_nullifiers,
+            height: tip,
+            orchard_position: position_counter,
+            ironwood_position,
+            frontiers,
+        })
+        .await?;
 
     // Spends are found above: every action's nullifier in every scanned block
     // is matched against our notes (seen_nullifiers). Nothing about our notes
@@ -745,11 +760,7 @@ async fn sync_inner(
         for (nullifier, txid, cmx, epk, action_nf) in &needs_memo {
             match fetch_memo(&client, fvk, &ivk_ext, txid, cmx, epk, action_nf).await {
                 Ok(Some(memo)) => {
-                    // update note in wallet with memo
-                    if let Ok(mut note) = wallet.get_note(nullifier) {
-                        note.memo = Some(memo);
-                        wallet.insert_note(&note).ok();
-                    }
+                    store.put_memo(*nullifier, memo).await.ok();
                 }
                 Ok(None) => {}
                 Err(e) => eprintln!("  memo fetch failed: {}", e),
@@ -758,7 +769,15 @@ async fn sync_inner(
     }
 
     // scan mempool for pending activity (full scan for privacy)
-    let mempool_found = scan_mempool(&client, fvk, &ivk_ext, &ivk_int, &wallet, json).await;
+    let mempool_found = scan_mempool(
+        &client,
+        fvk,
+        &ivk_ext,
+        &ivk_int,
+        &snapshot.nullifiers,
+        json,
+    )
+    .await;
 
     if !json {
         eprintln!(
@@ -1104,7 +1123,7 @@ async fn scan_mempool(
     fvk: &FullViewingKey,
     ivk_ext: &PreparedIncomingViewingKey,
     ivk_int: &PreparedIncomingViewingKey,
-    wallet: &Wallet,
+    wallet_nullifiers: &std::collections::HashSet<[u8; 32]>,
     json: bool,
 ) -> u32 {
     let blocks = match client.get_mempool_stream().await {
@@ -1132,12 +1151,6 @@ async fn scan_mempool(
             total_actions
         );
     }
-
-    // collect wallet nullifiers for spend detection
-    let wallet_nullifiers: Vec<[u8; 32]> = wallet
-        .shielded_balance()
-        .map(|(_, notes)| notes.iter().map(|n| n.nullifier).collect())
-        .unwrap_or_default();
 
     let mut found = 0u32;
 
