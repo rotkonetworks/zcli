@@ -70,14 +70,26 @@ for note in &found {
 `position_in_block`.
 
 `DecryptedNote::nullifier` is copied from the action the note was found in. It
-is the nullifier that action reveals, not the nullifier of the new note. To
-detect a spend, derive each note's own nullifier from the full viewing key and
-match that against later actions, as `zcli` does.
+is the nullifier that action reveals, not the nullifier of the new note, so it
+cannot be used to detect a spend.
 
-`BatchScanner` accumulates notes across blocks, but its
-`unspent_balance` / `spent_balance` / `unspent_notes` compare against that
-copied action nullifier, so every note it finds is counted as spent. Do not use
-them for balances.
+`BatchScanner` does that for you across blocks:
+
+```rust
+use zync_core::BatchScanner;
+
+let mut batch = BatchScanner::from_fvk(&fvk);
+for (height, actions) in blocks {
+    batch.scan_block(height, &actions);
+}
+println!("balance: {} zat", batch.unspent_balance());
+```
+
+Built with `from_fvk`, it derives each found note's own nullifier from the
+viewing key and counts the note as spent once a scanned action reveals it.
+Built with `BatchScanner::new` from an incoming viewing key alone it cannot
+derive nullifiers, so every note it finds stays unspent. It scans the external
+scope, so change notes are not included.
 
 ### Chain verification
 

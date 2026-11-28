@@ -8,9 +8,12 @@
 //!
 //! ## key properties
 //!
-//! - **verifiable**: any party receiving shares can check against header
-//!   and know they will decode the same secret as other honest parties
-//! - **low overhead**: for 256-bit secrets, header is ~32 bytes
+//! - **verifiable at reconstruction**: [`Player::reconstruct`] fails unless
+//!   the shares interpolate to the polynomials the header commits to, so
+//!   parties holding the same header recover the same secret or an error.
+//!   a single share cannot be checked on its own: [`Share::verify`] only
+//!   checks its format
+//! - **low overhead**: the header is 34 bytes whatever the secret's length
 //! - **threshold**: requires t-of-n shares to reconstruct
 //!
 //! ## usage
@@ -24,12 +27,7 @@
 //! let mut rng = rand::thread_rng();
 //! let (header, shares) = dealer.share(&secret, &mut rng);
 //!
-//! // players verify their shares against header
-//! for share in &shares {
-//!     assert!(share.verify(&header));
-//! }
-//!
-//! // any 3 shares can reconstruct
+//! // any 3 shares can reconstruct, and the result is checked against the header
 //! let reconstructed = Player::reconstruct(&header, &shares[0..3]).unwrap();
 //! assert_eq!(reconstructed, secret);
 //! ```
@@ -40,7 +38,7 @@
 //! - encode secret as polynomial coefficients
 //! - evaluate at n distinct points for shares
 //! - header commits to polynomial (lightweight commitment)
-//! - verification checks share consistency with header
+//! - reconstruction checks the interpolated polynomials against the header
 //!
 //! for threshold t and n parties:
 //! - polynomial degree: t-1
@@ -194,7 +192,9 @@ pub struct Share {
 }
 
 impl Share {
-    /// lightweight verification that share format matches header
+    /// format check only: the index is in range for this header and the data
+    /// is not empty. it does NOT check the share against the commitment; a
+    /// wrong share is caught by [`Player::reconstruct`].
     pub fn verify(&self, header: &Header) -> bool {
         header.verify_format(self)
     }
