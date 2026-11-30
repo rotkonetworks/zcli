@@ -1,7 +1,7 @@
 //! WASM-compatible parallel note scanner for Orchard
 //!
-//! This module provides trial decryption of Orchard notes using PreparedIncomingViewingKey
-//! from orchard 0.7. It's designed to work in both native and WASM environments:
+//! This module provides trial decryption of Orchard notes using orchard's
+//! PreparedIncomingViewingKey. It's designed to work in both native and WASM environments:
 //!
 //! - Native: Uses rayon for parallel scanning across CPU cores
 //! - WASM: Uses wasm-bindgen-rayon for multi-threaded scanning via Web Workers
@@ -208,10 +208,20 @@ fn compact_action_from_scan(action: &ScanAction) -> Option<CompactAction> {
 }
 
 /// batch scanner for processing multiple blocks efficiently
+///
+/// Built with [`BatchScanner::from_fvk`] it also tracks spends: each found
+/// note's own nullifier is derived from the viewing key, and the note counts
+/// as spent once a scanned action reveals it. Built with [`BatchScanner::new`]
+/// from an incoming viewing key alone it cannot derive nullifiers, so every
+/// note it finds stays unspent.
 pub struct BatchScanner {
     scanner: Scanner,
+    /// needed to derive a found note's own nullifier; absent when built from an ivk
+    fvk: Option<FullViewingKey>,
     /// found notes across all scanned blocks
     pub notes: Vec<DecryptedNote>,
+    /// each note's own nullifier, in step with `notes` (None without an fvk)
+    own_nullifiers: Vec<Option<[u8; 32]>>,
     /// nullifiers we've seen (for detecting spends)
     pub seen_nullifiers: std::collections::HashSet<[u8; 32]>,
     /// last scanned height
@@ -219,47 +229,67 @@ pub struct BatchScanner {
 }
 
 impl BatchScanner {
+    /// Finds notes but cannot tell which were spent; see the type docs.
     pub fn new(ivk: &IncomingViewingKey) -> Self {
         Self {
             scanner: Scanner::new(ivk),
+            fvk: None,
             notes: Vec::new(),
+            own_nullifiers: Vec::new(),
             seen_nullifiers: std::collections::HashSet::new(),
             last_height: 0,
         }
     }
 
     pub fn from_fvk(fvk: &FullViewingKey) -> Self {
-        Self::new(&fvk.to_ivk(Scope::External))
+        Self {
+            fvk: Some(fvk.clone()),
+            ..Self::new(&fvk.to_ivk(Scope::External))
+        }
     }
 
     /// scan a batch of actions from a block
     pub fn scan_block(&mut self, height: u32, actions: &[ScanAction]) {
-        // check for spent notes first
+        // every action reveals the nullifier of the note it spends
         for action in actions {
             self.seen_nullifiers.insert(action.nullifier);
         }
 
         // trial decrypt
-        let found = self.scanner.scan(actions);
-        self.notes.extend(found);
+        for note in self.scanner.scan(actions) {
+            self.push_found(note);
+        }
         self.last_height = height;
+    }
+
+    /// Record a found note with its own nullifier. `DecryptedNote::nullifier`
+    /// is the nullifier of the action the note arrived in (what that action
+    /// spent), never the note's own, so it must not be used to detect a spend.
+    fn push_found(&mut self, note: DecryptedNote) {
+        let own = self
+            .fvk
+            .as_ref()
+            .map(|fvk| note.note.nullifier(fvk).to_bytes());
+        self.own_nullifiers.push(own);
+        self.notes.push(note);
+    }
+
+    fn is_spent(&self, index: usize) -> bool {
+        self.own_nullifiers[index].is_some_and(|nf| self.seen_nullifiers.contains(&nf))
     }
 
     /// get unspent balance
     pub fn unspent_balance(&self) -> u64 {
-        self.notes
-            .iter()
-            .filter(|n| !self.seen_nullifiers.contains(&n.nullifier))
-            .map(|n| n.value)
-            .sum()
+        self.unspent_notes().iter().map(|n| n.value).sum()
     }
 
     /// get spent balance
     pub fn spent_balance(&self) -> u64 {
         self.notes
             .iter()
-            .filter(|n| self.seen_nullifiers.contains(&n.nullifier))
-            .map(|n| n.value)
+            .enumerate()
+            .filter(|(i, _)| self.is_spent(*i))
+            .map(|(_, n)| n.value)
             .sum()
     }
 
@@ -267,7 +297,9 @@ impl BatchScanner {
     pub fn unspent_notes(&self) -> Vec<&DecryptedNote> {
         self.notes
             .iter()
-            .filter(|n| !self.seen_nullifiers.contains(&n.nullifier))
+            .enumerate()
+            .filter(|(i, _)| !self.is_spent(*i))
+            .map(|(_, n)| n)
             .collect()
     }
 }
@@ -343,6 +375,86 @@ mod tests {
         let fvk = test_fvk();
         let scanner = BatchScanner::from_fvk(&fvk);
         assert_eq!(scanner.unspent_balance(), 0);
+        assert_eq!(scanner.spent_balance(), 0);
+    }
+
+    /// A note paid to `fvk`, as the scanner would report it: `nullifier` is
+    /// the receiving action's, not the note's own.
+    fn found_note(fvk: &FullViewingKey, value: u64, action_nf: [u8; 32]) -> DecryptedNote {
+        use orchard::note::{NoteVersion, RandomSeed, Rho};
+        let recipient = fvk.address(
+            orchard::keys::Diversifier::from_bytes([0u8; 11]),
+            Scope::External,
+        );
+        let rho = Rho::from_bytes(&action_nf).unwrap();
+        let rseed = (0u8..)
+            .find_map(|i| Option::from(RandomSeed::from_bytes([i; 32], &rho)))
+            .unwrap();
+        let note: Note = Option::from(Note::from_parts(
+            recipient,
+            orchard::value::NoteValue::from_raw(value),
+            rho,
+            rseed,
+            NoteVersion::V2,
+        ))
+        .unwrap();
+        DecryptedNote {
+            value,
+            cmx: ExtractedNoteCommitment::from(note.commitment()).to_bytes(),
+            note,
+            recipient,
+            nullifier: action_nf,
+            block_height: 1,
+            position_in_block: 0,
+        }
+    }
+
+    fn action_revealing(nullifier: [u8; 32]) -> ScanAction {
+        ScanAction {
+            nullifier,
+            cmx: [0u8; 32],
+            ephemeral_key: [0u8; 32],
+            enc_ciphertext: vec![0u8; 52],
+            block_height: 2,
+            position_in_block: 0,
+        }
+    }
+
+    #[test]
+    fn a_received_note_is_unspent_until_its_own_nullifier_appears() {
+        let fvk = test_fvk();
+        let mut scanner = BatchScanner::from_fvk(&fvk);
+        let action_nf = [7u8; 32];
+
+        // the block the note arrived in reveals the action's nullifier; that
+        // used to mark the note itself as spent
+        scanner.seen_nullifiers.insert(action_nf);
+        scanner.push_found(found_note(&fvk, 5_000, action_nf));
+        assert_eq!(scanner.unspent_balance(), 5_000);
+        assert_eq!(scanner.spent_balance(), 0);
+
+        // an unrelated spend changes nothing
+        scanner.scan_block(2, &[action_revealing([9u8; 32])]);
+        assert_eq!(scanner.unspent_balance(), 5_000);
+
+        // the note's own nullifier showing up is the spend
+        let own = scanner.notes[0].note.nullifier(&fvk).to_bytes();
+        assert_ne!(own, action_nf);
+        scanner.scan_block(3, &[action_revealing(own)]);
+        assert_eq!(scanner.unspent_balance(), 0);
+        assert_eq!(scanner.spent_balance(), 5_000);
+        assert!(scanner.unspent_notes().is_empty());
+    }
+
+    #[test]
+    fn without_a_full_viewing_key_nothing_is_reported_spent() {
+        let fvk = test_fvk();
+        let mut scanner = BatchScanner::new(&fvk.to_ivk(Scope::External));
+        let action_nf = [7u8; 32];
+        scanner.push_found(found_note(&fvk, 5_000, action_nf));
+        let own = scanner.notes[0].note.nullifier(&fvk).to_bytes();
+        scanner.scan_block(2, &[action_revealing(action_nf), action_revealing(own)]);
+        assert_eq!(scanner.unspent_balance(), 5_000);
         assert_eq!(scanner.spent_balance(), 0);
     }
 

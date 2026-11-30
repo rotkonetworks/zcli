@@ -16,6 +16,8 @@ zcli init sync
 zcli view balance --json
 ```
 
+Docs: [zafu.pro/zcli/docs](https://zafu.pro/zcli/docs).
+
 ## why agents
 
 The usual light wallet assumes a person: a prompt to confirm, a QR to look at, a
@@ -215,13 +217,13 @@ bin/
   integration-v09/ end-to-end integration harness (not published)
 
 crates/
-  zync-core/       shared primitives — FlyClient verification, scanning, gRPC proto
+  zync-core/       shared primitives — scanning, gRPC clients, cross-verification
+  zync-flyclient/  FlyClient verification over the ZIP-221 history tree
   zcash-wasm/      zafu — browser proving + wallet core (crate: zafu-wasm)
   zcash-voting/    shielded voting: ZKP delegation, vote commitments, Halo 2
   voting-wasm/     browser prover for the voting circuits
   pir-client/      private nullifier non-membership via PIR
   frost-spend/     FROST threshold spend authorization for orchard
-  osst/            frostito: nested FROST with OSST identification, DKG, proactive resharing
   zoda-vss/        verifiable secret sharing via reed-solomon coding
   ring-vrf-wasm/   Bandersnatch Ring VRF prover for zafu pro membership proofs
   maybe-rayon/     local fork: rayon shim compatible with halo2 on wasm32+atomics
@@ -310,8 +312,6 @@ If you find this useful, send some shielded ZEC:
 ```
 u153khs43zxz6hcnlwnut77knyqmursnutmungxjxd7khruunhj77ea6tmpzxct9wzlgen66jxwc93ea053j22afkktu7hrs9rmsz003h3
 ```
-
-Include a memo and it shows up on the [donation board](https://zcli.rotko.net/board.html).
 
 ## acknowledgments
 

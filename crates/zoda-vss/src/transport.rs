@@ -1,13 +1,14 @@
 //! qr transport — verified erasure-coded frames for air-gapped QR communication
 //!
 //! splits a payload into k data frames + (n-k) parity frames using reed-solomon
-//! over GF(256). any k frames reconstruct the payload. each frame carries a
+//! over GF(256). any k frames that include frame 0 reconstruct the payload. each frame carries a
 //! session ID (truncated SHA-256 of payload) for instant rejection of stray QRs.
 //!
 //! ## properties
 //!
 //! - **per-frame session binding**: stray QR from another source rejected on scan
-//! - **k-of-n erasure recovery**: any k frames (in any order) reconstruct payload
+//! - **k-of-n erasure recovery**: any k frames reconstruct the payload, once
+//!   frame 0 (the metadata frame) has been received
 //! - **verified reconstruction**: SHA-256(payload) checked after decode
 //! - **no expansion per frame**: data frames are verbatim payload chunks
 //! - **small header**: 8-byte session ID + 1-byte index per frame
@@ -18,7 +19,8 @@
 //! frame = session_id(8) || index(1) || chunk_data(ceil(payload_len/k))
 //! ```
 //!
-//! the first frame scanned establishes the session. subsequent frames with a
+//! frame 0 must be received first: any other frame that arrives before it is
+//! refused with `NeedMetadataFirst` and has to be scanned again. subsequent frames with a
 //! different session ID are silently dropped. after k valid frames, the payload
 //! is reconstructed and verified against the full SHA-256 hash embedded in frame 0.
 //!

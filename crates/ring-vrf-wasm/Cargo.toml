@@ -2,6 +2,7 @@
 name = "ring-vrf-wasm"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Bandersnatch Ring VRF prover for zafu pro membership proofs"
 
 [lib]

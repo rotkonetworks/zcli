@@ -1,165 +1,136 @@
 # zync-core
 
-Trust-minimized Zcash light client primitives. Verification, scanning, proving.
-Everything a light client needs to sync the Orchard shielded pool without trusting
-a server.
+Zcash light client primitives shared by `zcli`, `zclid`, `zidecar` and the
+license server: Orchard note scanning, gRPC clients, cross-verification helpers,
+and FlyClient chain verification (re-exported from
+[`zync-flyclient`](../zync-flyclient)).
+
+> Earlier versions of this crate proved the header chain with ligerito and
+> checked notes and nullifiers with NOMT merkle proofs. That system is retired.
+> The `verifier`, `nomt`, `actions`, `prover` and `trace` modules no longer
+> exist; the chain is now checked against Zcash's own proof of work.
 
 ## Trust model
 
-zync minimizes trust in the server. Every claim is verified cryptographically:
+1. **Chain.** `flyclient` checks a server's chain against proof of work through
+   the ZIP-221 history tree that every header commits to, down to an anchor
+   block compiled into the client. See the
+   [`zync-flyclient` README](../zync-flyclient/README.md) for what is and is
+   not checked.
+2. **Notes and spends.** Found on the client by scanning every block. A note is
+   accepted only if trial decryption succeeds *and* the commitment recomputed
+   from the decrypted fields equals the `cmx` the server sent, so a server
+   cannot forge a ciphertext that decrypts to an arbitrary value. Wallets find
+   spends by matching their notes' nullifiers against the nullifiers in the
+   scanned actions. Nothing about the wallet's notes is sent to the server.
+3. **Cross-verification.** Tip hashes are compared across independent
+   lightwalletd endpoints; at least 2/3 of the responding nodes must agree.
 
-```
-hardcoded activation hash
-        │
-        ▼
-  ┌─────────────┐     ligerito polynomial commitment
-  │ header chain │────────────────────────────────────── proven NOMT roots
-  │    proof     │     O(log n) verification,           (tree_root, nullifier_root,
-  └─────────────┘     no headers transmitted             actions_commitment)
-        │                                                    │
-        ├────────────────────────┬────────────────────────────┤
-        ▼                       ▼                            ▼
-  ┌───────────┐          ┌────────────┐              ┌─────────────┐
-  │ commitment│          │ nullifier  │              │   actions   │
-  │   proofs  │          │   proofs   │              │ commitment  │
-  └───────────┘          └────────────┘              │    chain    │
-  NOMT sparse            NOMT sparse                └─────────────┘
-  merkle proof:          merkle proof:               SHA256 merkle root
-  note exists            spent/unspent               per block, Blake2b
-  in global tree         status                      running chain
-
-        │                       │                            │
-        ▼                       ▼                            ▼
-  received notes          balance is               server didn't omit,
-  are real                 correct                 insert, or reorder
-                                                   actions in any block
-```
-
-**What's verified:**
-
-1. **Header chain.** Block headers encoded into a trace polynomial, proven with
-   [ligerito](https://crates.io/crates/ligerito). The verifier checks the proof
-   in O(log n) without seeing any headers. Chain continuity (prev_hash linkage),
-   difficulty, and height progression are enforced by trace constraints.
-
-2. **State proofs.** NOMT sparse merkle proofs for note commitments and nullifiers.
-   Each proof's root is bound to the header-proven tree root. Commitment proofs
-   verify received notes exist. Nullifier proofs verify spent/unspent status.
-
-3. **Actions integrity.** Running Blake2b chain over per-block orchard action
-   merkle roots. Checked against the header-proven value. Detects any tampering
-   with the compact block action data the server sends during sync.
-
-4. **Cross-verification.** BFT majority (>2/3) consensus against independent
-   lightwalletd nodes. Tip and activation block hashes compared across providers.
-   Prevents single-server eclipse attacks.
-
-5. **Trial decryption.** After decrypting a note, the commitment is recomputed
-   from the decrypted fields and compared to the server-provided cmx. A malicious
-   server cannot forge ciphertexts that decrypt to notes with arbitrary values.
-
-**What's NOT verified (scope boundaries):**
-
-- Proof-of-work. Headers are committed, not validated for PoW. The header proof
-  proves the server's chain is internally consistent and matches the activation
-  anchor. It doesn't re-validate every block.
-- Sapling pool. Only Orchard is supported.
+Scope: Orchard-format actions only. There is no Sapling support.
 
 ## Modules
 
 | Module | Purpose |
 |--------|---------|
-| `verifier` | Ligerito header chain proof verification (epoch + tip, parallel) |
-| `nomt` | NOMT sparse merkle proof verification for commitments and nullifiers |
-| `actions` | Per-block actions merkle root and running commitment chain |
-| `scanner` | Orchard trial decryption with cmx verification (native + WASM parallel) |
-| `sync` | Sync verification primitives: header proof validation, commitment/nullifier batch verification, cross-verify consensus, memo ciphertext extraction |
-| `prover` | Ligerito proof generation from header chain traces |
-| `trace` | Header chain trace encoding (headers → polynomial) |
-| `client` | gRPC clients for zidecar and lightwalletd (feature-gated) |
+| `flyclient` | Re-export of the `zync-flyclient` crate: FlyClient verification over the ZIP-221 history tree |
+| `scanner` | Orchard trial decryption with `cmx` recomputation; sequential, or parallel with rayon |
+| `sync` | Pure helpers: cross-verification tally, block hash comparison, memo ciphertext extraction |
+| `endpoints` | Public lightwalletd endpoints used for cross-verification |
+| `client` | gRPC clients for zidecar and lightwalletd (`client` feature) |
+| `wasm_api` | `wasm-bindgen` exports of the constants and `sync` helpers (`wasm` feature) |
+| `error` | `ZyncError` and `Result` |
+
+Also re-exported at the crate root: `Scanner`, `BatchScanner`, `ScanAction`,
+`DecryptedNote`, the Orchard key types (`OrchardFvk`, `IncomingViewingKey`,
+`Scope`, `SpendingKey`), and the activation constants
+(`ORCHARD_ACTIVATION_HEIGHT`, `IRONWOOD_ACTIVATION_HEIGHT`, their testnet
+counterparts, `ACTIVATION_HASH_MAINNET`, `IRONWOOD_ACTIVATION_HASH_MAINNET`).
 
 ## Usage
-
-### Sync verification (light client)
-
-```rust
-use zync_core::{sync, Scanner};
-
-// 1. verify header proof → extract proven NOMT roots
-let proven = sync::verify_header_proof(&proof_bytes, tip, /*mainnet=*/true)?;
-
-// 2. scan compact blocks
-let scanner = Scanner::from_fvk(&fvk);
-let notes = scanner.scan(&actions);
-
-// 3. verify received notes exist (NOMT commitment proofs)
-sync::verify_commitment_proofs(&proofs, &cmxs, &proven, &server_root)?;
-
-// 4. verify nullifier status (NOMT nullifier proofs)
-let spent = sync::verify_nullifier_proofs(&nf_proofs, &nfs, &proven, &nf_root)?;
-
-// 5. verify block actions weren't tampered with
-sync::verify_actions_commitment(&running, &proven.actions_commitment, true)?;
-```
-
-### Proof generation (server)
-
-```rust
-use zync_core::{trace, prover};
-
-// encode headers into trace polynomial
-let mut trace = trace::encode_trace(
-    &headers, &state_roots,
-    [0u8; 32], [0u8; 32],  // initial commitments
-    tip_tree_root, tip_nullifier_root, final_actions_commitment,
-)?;
-
-// generate proof (auto-selects config based on trace size)
-let proof = prover::HeaderChainProof::prove_auto(&mut trace)?;
-let bytes = proof.serialize_full()?;
-```
 
 ### Note scanning
 
 ```rust
-use zync_core::{Scanner, ScanAction, Scope};
+use zync_core::{ScanAction, Scanner, Scope};
 
-// from full viewing key (external scope, received notes)
+// external scope: notes received from others
 let scanner = Scanner::from_fvk(&fvk);
+// or pick the scope (Scope::Internal finds change)
+let change = Scanner::from_fvk_scoped(&fvk, Scope::Internal);
 
-// scan sequentially (WASM) or in parallel (native with rayon)
+// parallel when the `parallel` feature is on, sequential otherwise
 let found = scanner.scan(&actions);
+for note in &found {
+    println!("{} zat at height {}", note.value, note.block_height);
+}
+```
 
-// batch scanner tracks nullifiers across blocks
+`ScanAction` carries the compact action as the server sends it: `nullifier`,
+`cmx`, `ephemeral_key`, `enc_ciphertext`, `block_height` and
+`position_in_block`.
+
+`DecryptedNote::nullifier` is copied from the action the note was found in. It
+is the nullifier that action reveals, not the nullifier of the new note, so it
+cannot be used to detect a spend.
+
+`BatchScanner` does that for you across blocks:
+
+```rust
+use zync_core::BatchScanner;
+
 let mut batch = BatchScanner::from_fvk(&fvk);
-for block in blocks {
-    batch.scan_block(block.height, &block.actions);
+for (height, actions) in blocks {
+    batch.scan_block(height, &actions);
 }
 println!("balance: {} zat", batch.unspent_balance());
+```
+
+Built with `from_fvk`, it derives each found note's own nullifier from the
+viewing key and counts the note as spent once a scanned action reveals it.
+Built with `BatchScanner::new` from an incoming viewing key alone it cannot
+derive nullifiers, so every note it finds stays unspent. It scans the external
+scope, so change notes are not included.
+
+### Chain verification
+
+```rust
+use zync_core::flyclient::{verify_wallet, Checkpoint, FlyParams, Network};
+
+let checkpoint = Checkpoint::mainnet();
+let chain = verify_wallet(
+    &proof,               // FlyClientProof from zidecar
+    Network::Mainnet,
+    &FlyParams::default(),
+    &checkpoint,
+    now_secs,             // caller's clock
+    last_seen_height,     // refuse a tip below this
+)?;
 ```
 
 ### Cross-verification
 
 ```rust
+use zync_core::endpoints::CROSSVERIFY_MAINNET;
 use zync_core::sync::{hashes_match, CrossVerifyTally};
 
-// compare block hashes (handles LE/BE byte order)
+// handles the byte-order difference between lightwalletd and zidecar
 assert!(hashes_match(&zidecar_hash, &lightwalletd_hash));
 
-// BFT tally
 let tally = CrossVerifyTally { agree: 4, disagree: 1 };
-assert!(tally.has_majority()); // 4/5 > 2/3
+assert!(tally.has_majority()); // needs >= ceil(2/3 * total)
 ```
+
+`hashes_match` returns `true` when either hash is empty, so check for a missing
+hash before relying on it.
 
 ### Memo extraction
 
 ```rust
 use zync_core::sync::extract_enc_ciphertext;
 
-// extract 580-byte encrypted ciphertext from raw V5 transaction
+// the 580-byte enc_ciphertext of the action matching cmx + epk in a raw V5 tx
 if let Some(enc) = extract_enc_ciphertext(&raw_tx, &cmx, &epk) {
-    // decrypt with orchard try_note_decryption using your orchard version
-    // ...
+    // decrypt with try_note_decryption from your own orchard dependency
 }
 ```
 
@@ -167,30 +138,29 @@ if let Some(enc) = extract_enc_ciphertext(&raw_tx, &cmx, &epk) {
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `client` | yes | gRPC clients for zidecar and lightwalletd |
-| `parallel` | yes | Rayon-based parallel note scanning |
-| `wasm` | no | WASM bindings (wasm-bindgen, console_error_panic_hook) |
-| `wasm-parallel` | no | WASM + parallel (requires SharedArrayBuffer) |
+| `client` | yes | gRPC clients for zidecar and lightwalletd (tonic, tokio) |
+| `parallel` | yes | rayon-based parallel note scanning |
+| `wasm` | no | `wasm-bindgen` exports in `wasm_api` |
+| `wasm-parallel` | no | `wasm` + `parallel` through `wasm-bindgen-rayon` (needs `SharedArrayBuffer`) |
 
-### WASM build
+For a WASM build, turn the defaults off:
 
-```sh
-# single-threaded
-cargo build --target wasm32-unknown-unknown \
-  --no-default-features --features wasm
-
-# multi-threaded (requires COOP/COEP headers for SharedArrayBuffer)
-RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals' \
-  cargo build --target wasm32-unknown-unknown \
-  --no-default-features --features wasm-parallel \
-  -Z build-std=panic_abort,std
+```toml
+zync-core = { version = "0.6", default-features = false, features = ["wasm-parallel"] }
 ```
+
+Nothing in this repository builds `zync-core` for wasm32 today. The browser
+wallet (`zafu-wasm`) depends on `zync-flyclient` directly, which avoids this
+crate's Orchard and gRPC dependencies, and does its own scanning. If you do
+build this crate for wasm32, follow the recipe in the
+[`zcash-wasm` README](../zcash-wasm/README.md#build): nightly, `-Zbuild-std`,
+and the target flags from the workspace `.cargo/config.toml`.
 
 ## Cross-verification endpoints
 
-Default mainnet endpoints from two independent operators, geographically distributed:
+`endpoints::CROSSVERIFY_MAINNET`, one node per region from two operators:
 
-| Endpoint | Provider | Region |
+| Endpoint | Operator | Region |
 |----------|----------|--------|
 | `na.zec.rocks` | zec.rocks | North America |
 | `eu.zec.rocks` | zec.rocks | Europe |
@@ -199,51 +169,8 @@ Default mainnet endpoints from two independent operators, geographically distrib
 | `eu.zec.stardust.rest` | Chainsafe | Europe |
 | `jp.zec.stardust.rest` | Chainsafe | Japan |
 
-Available as `zync_core::client::CROSSVERIFY_MAINNET`.
-
-## Wire formats
-
-### Header proof
-
-```
-[epoch_full_size: u32 LE]
-[epoch_full_proof]
-[tip_full_proof]
-```
-
-Each full proof:
-```
-[public_outputs_len: u32 LE]
-[public_outputs: bincode ProofPublicOutputs]
-[log_size: u8]
-[ligerito_proof: bincode FinalizedLigeritoProof]
-```
-
-### Trace layout
-
-32 fields per header (BinaryElem32 = 4 bytes each):
-
-| Fields | Content |
-|--------|---------|
-| 0 | height |
-| 1-8 | block_hash (32 bytes) |
-| 9-16 | prev_hash (32 bytes) |
-| 17 | nBits |
-| 18 | cumulative_difficulty |
-| 19 | running commitment |
-| 20-23 | sapling_root (epoch boundaries) |
-| 24-27 | orchard_root (epoch boundaries) |
-| 28-29 | nullifier_root (epoch boundaries) |
-| 30 | state_commitment |
-| 31 | reserved |
-
-Sentinel row (24 fields after last header):
-
-| Fields | Content |
-|--------|---------|
-| 0-7 | tip_tree_root |
-| 8-15 | tip_nullifier_root |
-| 16-23 | final_actions_commitment |
+`endpoints::CROSSVERIFY_TESTNET` holds `testnet.zec.rocks`. The individual
+`LIGHTWALLETD_*` constants are public too, and `client` re-exports all of them.
 
 ## License
 

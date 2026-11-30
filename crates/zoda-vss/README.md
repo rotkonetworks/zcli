@@ -1,72 +1,122 @@
 # zoda-vss
 
-verifiable secret sharing via reed-solomon coding.
+secret sharing with a commitment, via reed-solomon coding over GF(2^8), plus an
+erasure-coded frame transport for air-gapped QR codes.
 
-based on observations from guillermo angeris: for messages larger than ~128 bits, you can do verifiable shamir secret sharing with very little additional overhead.
+based on observations from guillermo angeris: for messages larger than ~128
+bits, a shamir sharing can be made verifiable with very little overhead.
 
-note: this is VSS (verifiable secret sharing), not to be confused with commonware's ZODA which is a data availability coding scheme.
+note: this is VSS (verifiable secret sharing), not to be confused with
+commonware's ZODA, which is a data availability coding scheme.
 
 ## security warning
 
 this crate has not been audited. use at your own risk.
 
-## features
+## secret sharing
 
-- **verifiable**: parties receiving shares can check against header and know they will decode the same secret
-- **low overhead**: for 256-bit secrets, header is just 34 bytes (2 bytes params + 32 bytes commitment)
-- **threshold**: standard t-of-n threshold reconstruction
-- **no_std**: works in constrained environments
-
-## usage
+- **threshold**: any t of n shares reconstruct the secret
+- **committed**: the header carries a SHA-256 commitment to the polynomials, and
+  reconstruction fails with `CommitmentMismatch` unless the shares interpolate
+  to exactly those polynomials
+- **low overhead**: the header is 34 bytes whatever the secret's length
+  (threshold, total, 32-byte commitment)
+- **no_std**: builds without `std` (needs `alloc`)
 
 ```rust
 use zoda_vss::{Dealer, Player};
 
-// dealer creates 3-of-5 shares for a 32-byte secret
+// 3-of-5 shares of a 32-byte secret
 let secret = [0x42u8; 32];
 let dealer = Dealer::new(3, 5);
 let (header, shares) = dealer.share(&secret, &mut rng);
 
-// players verify their shares
-for share in &shares {
-    assert!(share.verify(&header));
-}
-
-// any 3 shares can reconstruct
+// any 3 shares reconstruct, and the result is checked against the header
 let reconstructed = Player::reconstruct(&header, &shares[0..3])?;
 assert_eq!(reconstructed, secret);
 ```
 
-## theory
+### what is and is not verified
 
-reed-solomon encoding over GF(2^8):
+the check happens in `Player::reconstruct`, not on a single share:
 
-1. secret bytes become constant terms of degree-(t-1) polynomials
-2. random coefficients fill higher-degree terms
-3. shares are polynomial evaluations at points 1..=n
-4. header commits to polynomial coefficients via SHA-256
-5. reconstruction uses lagrange interpolation at x=0
+- the polynomials interpolated from the first t shares must hash to the
+  header's commitment
+- any further shares passed in must lie on those same polynomials
 
-key insight: verification is lightweight because the header commitment allows any party to check that their share is consistent with the encoded polynomial, ensuring all honest parties reconstruct the same secret.
+so players who hold the same header and reach the threshold either recover the
+same secret or get an error. a wrong or tampered share is caught at that point.
 
-## comparison with polynomial commitments
+`Share::verify(&header)` is only a format check: the index is in `1..=total`
+and the data is not empty. it does **not** tell a player that their share is
+consistent with the commitment. a single share cannot be checked on its own in
+this scheme, because the commitment is a hash of the coefficients.
 
-| aspect | polynomial commitments | zoda |
+limits: `total` must be below 255, and `Dealer::new` panics on a zero threshold
+or `total < threshold`.
+
+### theory
+
+1. each secret byte is the constant term of a degree-(t-1) polynomial
+2. random coefficients fill the higher-degree terms
+3. shares are the evaluations at points 1..=n
+4. the header is SHA-256 over (t, n, all coefficients)
+5. reconstruction is lagrange interpolation, then a commitment check
+
+### comparison with polynomial commitments
+
+| aspect | polynomial commitments | zoda-vss |
 |--------|----------------------|------|
-| header size | O(threshold) group elements | O(1) hash |
-| verification | group operations | hash comparison |
+| header size | O(threshold) group elements | one hash |
+| share checkable on its own | yes | no, only at reconstruction |
+| verification cost | group operations | interpolation and one hash |
 | homomorphic | yes | no |
 | dealer construction | collective possible | dealer only |
 
-use zoda when:
-- bandwidth matters more than homomorphic properties
-- dealer is trusted to construct correctly
-- lightweight verification is preferred
+use zoda-vss when bandwidth matters more than algebraic properties and it is
+enough to detect a bad share at reconstruction. use polynomial commitments when
+each party must be able to check its own share on receipt, or when commitments
+need to be combined.
 
-use polynomial commitments when:
-- need to aggregate/combine commitments
-- collective secret construction required
-- stronger algebraic properties needed
+## qr transport
+
+`zoda_vss::transport` splits a payload into k data frames and n-k parity
+frames. `zcli` and `zafu-wasm` use it to move transactions between a wallet and
+an air-gapped signer.
+
+```rust
+use zoda_vss::transport::{Decoder, Encoder};
+
+let (frames, session_id) = Encoder::encode(payload, 3, 5); // 3-of-5
+
+let mut decoder = Decoder::new();
+for frame in &frames[..3] {
+    decoder.receive(&frame.to_bytes())?;
+}
+let recovered = decoder.reconstruct()?;
+```
+
+- each frame is `session_id(8) || index(1) || data`; the session id is the
+  first 8 bytes of SHA-256(payload), so a stray QR from another source is
+  rejected on scan
+- data frames are verbatim payload chunks; parity frames allow recovery when
+  some are missed
+- the reconstructed payload is checked against the full SHA-256 carried in
+  frame 0
+- `Encoder::encode_auto(payload, max_qr_bytes, redundancy_pct)` picks k and n
+  from the payload size and the QR capacity
+
+frame 0 carries the metadata (version, k, n, length, hash) and the decoder
+needs it first: `receive` returns `NeedMetadataFirst` for any other frame that
+arrives before it, and that frame has to be scanned again afterwards. so frame
+0 is always one of the k frames.
+
+## features
+
+| feature | default | description |
+|---------|---------|-------------|
+| `std` | yes | `std::error::Error` impls; turn off for `no_std` |
+| `serde` | no | `Serialize` / `Deserialize` on `Header` and `Share` |
 
 ## license
 

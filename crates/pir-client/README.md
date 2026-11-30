@@ -4,7 +4,25 @@ Private Information Retrieval client for [vote-nullifier-pir](https://github.com
 
 Used by Zcash wallets integrating shielded voting: before building a delegation ZKP, a wallet must prove its notes' nullifiers are absent from the on-chain nullifier set. `pir-client` avoids downloading the full set by performing a two-tier YPIR query that returns only a short authentication path.
 
+## This copy is a vendored fork
+
+This directory is a fork of the `pir-client` crate from
+[valargroup/vote-nullifier-pir](https://github.com/valargroup/vote-nullifier-pir),
+rebased onto upstream 0.7.2 and kept for the browser prover in
+[`voting-wasm`](../voting-wasm). Differences from upstream:
+
+- **tokio is stripped from wasm32 builds.** The async `PirClient` works on both
+  targets and takes its HTTP layer from the caller through the `Transport`
+  trait (in the browser, a JS `fetch` callback). `PirClientBlocking` is native
+  only.
+- **The default feature is `zakura`**, which selects the Zakura builds of its
+  dependencies (`pir-types`, `imt-tree`). `upstream` selects the original ones.
+- The crate is excluded from the repository workspace and builds through
+  `voting-wasm`, which has its own `Cargo.lock`.
+
 ## Usage
+
+Native, blocking:
 
 ```rust
 use std::sync::Arc;
@@ -17,7 +35,7 @@ let proof: ImtProofData = client.fetch_proof(my_nullifier)?;
 assert!(proof.verify(my_nullifier));
 ```
 
-Async equivalent:
+Async, on native or wasm32:
 
 ```rust
 use std::sync::Arc;
@@ -39,4 +57,4 @@ The returned `ImtProofData { root, nf_bounds, leaf_pos, path: [Fp; 29] }` is the
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0. See [LICENSE-MIT](../../LICENSE-MIT) and [LICENSE-APACHE](../../LICENSE-APACHE).
+Dual-licensed under MIT or Apache-2.0, as upstream. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).

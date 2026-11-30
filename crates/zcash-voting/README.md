@@ -2,6 +2,33 @@
 
 Client-side library for integrating [Zcash shielded voting](https://github.com/valargroup/vote-sdk) into a wallet. Wraps the Halo 2 ZKPs, voting hotkey construction from stored app-owned secret material, share construction, and governance-PCZT assembly that a wallet needs to participate in an on-chain voting round.
 
+## This copy is a vendored fork
+
+This directory is a fork of
+[valargroup/zcash_voting](https://github.com/valargroup/zcash_voting), kept
+for the browser prover in [`voting-wasm`](../voting-wasm). It differs from
+upstream in ways that matter when reading the rest of this README, which is
+upstream's and describes the full native wallet API:
+
+- **Only the `wasm-slim` feature builds here, and it is the default.** It is
+  the pure byte-in/byte-out core: hotkeys, governance PCZT construction, the
+  delegation and vote proofs, and the `wasm_casting` / `wasm_delegation` entry
+  points. It has no SQLite, no network transport and no threads.
+- **The `native` feature does not currently compile in this repository.** It
+  pulls `zcash_client_backend` and `zcash_client_sqlite`, which are not on the
+  Zakura dependency line this fork uses. Everything below that goes through
+  `VotingDb`, `prelude`, `precompute`, `confirmation`, `session`, `share`,
+  `storage`, `pir` or `tree_sync` is gated on `native` and is therefore
+  unavailable here.
+- **Dependencies are the Zakura Common 2.0 crates**, not upstream's
+  `orchard 0.15` / librustzcash pins. See [Dependency notes](#dependency-notes).
+- The crate is excluded from the repository workspace and builds through
+  `voting-wasm`, which has its own `Cargo.lock`.
+
+Additional features in this fork: `parallel` forwards halo2's multi-threaded
+proving, and `selftest` adds a synthetic wallet and a zero-input proving probe
+for tests and timing builds.
+
 ## Usage
 
 Wallets should import `zcash_voting::prelude::*` and follow the stable setup →
@@ -46,8 +73,8 @@ precompute → delegate → vote → share lifecycle:
 | Crate | Purpose |
 |---|---|
 | **`zcash_voting`** (this crate) | Stable wallet API: round setup, note bundles, delegation precompute/proving, voting hotkey reconstruction from stored app-owned secret material, and round-state storage. |
-| [`vote-commitment-tree`](../vote-commitment-tree) | Append-only Poseidon Merkle tree for VANs and vote commitments. |
-| [`vote-commitment-tree-client`](../vote-commitment-tree-client) | HTTP client + CLI for syncing the vote commitment tree from a running chain node. |
+| [`vote-commitment-tree`](https://crates.io/crates/vote-commitment-tree) | Append-only Poseidon Merkle tree for VANs and vote commitments. Taken from crates.io; not vendored in this repository. |
+| [`vote-commitment-tree-client`](https://crates.io/crates/vote-commitment-tree-client) | HTTP client + CLI for syncing the vote commitment tree from a running chain node. Taken from crates.io, `native` only. |
 
 ## Public modules
 
@@ -183,21 +210,25 @@ The crate no longer accepts root wallet seed material for delegation signing.
 
 ## Dependency notes
 
-`zcash_voting` uses the upstream Ironwood dependency stack selected by the
-workspace root. `Cargo.toml` is the source of truth for version and
-feature requirements, and `Cargo.lock` records the exact package sources and
-versions used by this branch.
+This fork is on the Zakura Common 2.0 line, pinned to exact versions.
+`Cargo.toml` is the source of truth for version and feature requirements; the
+exact resolved versions are in `voting-wasm`'s `Cargo.lock`, since this crate
+is not a member of the repository workspace. The voting circuits must match the
+live voting chain, which is why this stays on 2.0 while the rest of the
+repository has moved to Zakura Common 4.0.
 This release line requires Rust 1.88 or newer.
 
-- **`orchard 0.15`** from [zcash/orchard](https://github.com/zcash/orchard),
-  with `unstable-voting-circuits` enabled for the governance proof paths.
-- **`voting-circuits 0.9.0-rc.3`** from [valargroup/voting-circuits](https://github.com/valargroup/voting-circuits)
+- **`zakura-orchard 2.0.0`** (imported as `orchard`), with
+  `unstable-voting-circuits` enabled for the governance proof paths.
+- **`voting-circuits 0.12.2`** from [valargroup/voting-circuits](https://github.com/valargroup/voting-circuits)
   for the delegation and vote proof circuits.
-- **`vote-commitment-tree 0.3`** and **`vote-commitment-tree-client 0.5`** for
-  vote commitment tree state and optional HTTP sync.
-- **`pczt`, `zcash_client_backend`, `zcash_client_sqlite`, `zcash_keys`,
-  `zcash_primitives`, and `zcash_protocol`** from the pinned librustzcash
-  revision for the Zcash protocol, wallet, PCZT, and storage dependencies.
+- **`vote-commitment-tree 0.6.3`**, and **`vote-commitment-tree-client 0.8.3`**
+  under `native`, for vote commitment tree state and optional HTTP sync.
+- **`zakura-pczt 0.1.0-rc4`, `zakura-keys`, `zakura-primitives` and
+  `zakura-protocol` 2.0.0** (imported as `pczt`, `zcash_keys`,
+  `zcash_primitives`, `zcash_protocol`) for the Zcash protocol and PCZT types.
+- `zcash_client_backend` and `zcash_client_sqlite` are needed only by `native`
+  and have no Zakura release, which is why that feature does not build here.
 
 ## Migrating from 0.10
 
@@ -236,4 +267,4 @@ This release line requires Rust 1.88 or newer.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0. See [LICENSE-MIT](../LICENSE-MIT) and [LICENSE-APACHE](../LICENSE-APACHE).
+Dual-licensed under MIT or Apache-2.0, as upstream. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
