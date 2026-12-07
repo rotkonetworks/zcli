@@ -605,6 +605,9 @@ impl CompactTxStreamer for LwdService {
         .unwrap_or(info.blocks as u64);
 
         let sapling_height: u64 = if self.testnet { 280000 } else { 419200 };
+        let (upgrade_name, upgrade_height) = info
+            .next_pending_upgrade(block_height)
+            .unwrap_or_else(|| (String::new(), 0));
 
         Ok(Response::new(LightdInfo {
             version: "0.4.18".to_string(),
@@ -626,6 +629,10 @@ impl CompactTxStreamer for LwdService {
             estimated_height: block_height,
             zcashd_build: node.as_ref().map(|n| n.build.clone()).unwrap_or_default(),
             zcashd_subversion: node.map(|n| n.subversion).unwrap_or_default(),
+            donation_address: String::new(),
+            upgrade_name,
+            upgrade_height,
+            lightwallet_protocol_version: String::new(),
         }))
     }
 
