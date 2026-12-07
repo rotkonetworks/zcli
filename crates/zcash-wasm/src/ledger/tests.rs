@@ -252,6 +252,7 @@ fn shielded_pczt(
         lock_time: 0,
         expiry_height: BlockHeight::from_u32(0),
         transparent: None,
+        pq_transparent: None,
         sapling: None,
         orchard,
         ironwood,
@@ -719,6 +720,7 @@ fn a_pczt_that_was_not_io_finalized_is_refused_before_the_device() {
         lock_time: 0,
         expiry_height: BlockHeight::from_u32(0),
         transparent: None,
+        pq_transparent: None,
         sapling: None,
         orchard: None,
         ironwood: Some(shielded_bundle(
@@ -770,6 +772,7 @@ fn mainnet_ufvk() -> String {
     .unwrap()
     .to_unified_full_viewing_key()
     .encode(&MainNetwork)
+    .unwrap()
 }
 
 fn ufvk_chunks(ufvk: &str, chunk: usize) -> Vec<Vec<u8>> {

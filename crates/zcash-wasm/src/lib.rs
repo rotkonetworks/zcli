@@ -167,7 +167,7 @@ pub fn ironwood_active(branch_id: u32) -> bool {
 fn guard_orchard_spend_allowed(branch_id: u32) -> Result<(), String> {
     if ironwood_active(branch_id) {
         return Err(format!(
-            "orchard spends are disabled from NU6.3 on (NU6.3 and NU7) (live consensus branch id \
+            "orchard spends are disabled from NU6.3 on (NU6.3, NU7 and NU8) (live consensus branch id \
              {:#010x}): an orchard bundle built now is rejected by the network. \
              Spend from the ironwood pool instead (build_ironwood_send_pczt); \
              orchard funds must first cross the one-way turnstile \
@@ -259,7 +259,7 @@ fn orchard_protocol_for_branch(
 ) -> orchard::bundle::BundleVersion {
     use zcash_protocol::consensus::BranchId;
     match branch {
-        BranchId::Nu6_3 | BranchId::Nu7 => orchard::bundle::BundleVersion::orchard_v3(),
+        BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8 => orchard::bundle::BundleVersion::orchard_v3(),
         BranchId::Nu6_2 => orchard::bundle::BundleVersion::orchard_v2(),
         _ => orchard::bundle::BundleVersion::orchard_insecure_v1(),
     }
@@ -2050,7 +2050,8 @@ abandon abandon abandon art";
         let ufvk = UnifiedSpendingKey::from_seed(&MainNetwork, &seed, zip32::AccountId::ZERO)
             .unwrap()
             .to_unified_full_viewing_key()
-            .encode(&MainNetwork);
+            .encode(&MainNetwork)
+            .unwrap();
         let watch = WatchOnlyWallet::from_fvk_bytes(&keys.fvk.to_bytes(), 0, true).unwrap();
 
         let hex = "a1b2c3d4e5f60718293a4b";
@@ -2441,8 +2442,9 @@ abandon abandon abandon art";
     fn test_guard_orchard_spend_allowed() {
         assert!(guard_orchard_spend_allowed(0x5437_F330).is_ok());
         assert!(guard_orchard_spend_allowed(NU6_3_BRANCH_ID).is_err());
-        // NU7 keeps orchard outputs disabled: the guard must hold there too.
+        // NU7 and NU8 keep orchard outputs disabled: the guard must hold there too.
         assert!(guard_orchard_spend_allowed(crate::node_params::NU7_BRANCH_ID).is_err());
+        assert!(guard_orchard_spend_allowed(crate::node_params::NU8_BRANCH_ID).is_err());
     }
 
     #[test]

@@ -162,11 +162,12 @@ impl SpendKeys {
         let ufvk = UnifiedSpendingKey::from_seed(&MainNetwork, &*self.seed, self.account)
             .map_err(|e| JsError::new(&format!("account key derivation failed: {e:?}")))?
             .to_unified_full_viewing_key();
-        Ok(if self.mainnet {
+        let encoded = if self.mainnet {
             ufvk.encode(&MainNetwork)
         } else {
             ufvk.encode(&TestNetwork)
-        })
+        };
+        encoded.map_err(|e| JsError::new(&format!("ufvk encode failed: {e:?}")))
     }
 
     /// The account's default receive address exactly as the scanner derives it

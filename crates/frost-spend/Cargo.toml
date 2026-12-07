@@ -15,7 +15,7 @@ wasm = ["getrandom/js"]
 # FROST ciphersuites live in zakura-reddsa-frost (`reddsa_frost::redpallas`),
 # which pulls frost-rerandomized 3.0 with serialization and keeps the FROST
 # APIs on rand_core 0.6 RNGs.
-reddsa-frost = { package = "zakura-reddsa-frost", version = "=4.0.0" }
+reddsa-frost = { package = "zakura-reddsa-frost", version = "=7.0.0-alpha.2" }
 # frost-rerandomized 3.0 moved rerandomized signing out of reddsa's redpallas
 # module: `redpallas::rerandomized` re-exports aggregate/Randomizer/
 # RandomizedParams, but per-share signing with an explicit randomizer (our
@@ -31,10 +31,10 @@ rand_core = "0.6"
 # built from the public raw encoding in keys::frost_fvk (see the note there).
 # `wallet` + `zip32-addresses` keep the FVK address derivation in keys.rs
 # (both default features since Common 3.0/4.0).
-orchard = { package = "zakura-orchard", version = "=4.0.0", default-features = false, features = ["backend-halo2", "wallet", "zip32-addresses", "unstable-frost"] }
+orchard = { package = "zakura-orchard", version = "=7.0.0-alpha.2", default-features = false, features = ["backend-halo2", "wallet", "zip32-addresses", "unstable-frost"] }
 
 # Pallas curve
-pasta_curves = { package = "zakura-pasta-curves", version = "=4.0.0" }
+pasta_curves = { package = "zakura-pasta-curves", version = "=7.0.0-alpha.2" }
 
 # frostito: nested FROST + hardened DKG + resharing on ZF frost-core
 # (public extract from zeratul, canonical upstream penumbrafi/frostito).

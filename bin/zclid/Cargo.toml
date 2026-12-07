@@ -30,9 +30,9 @@ tower = "0.4"
 # `zakura-orchard` and crates.io `orchard` as unrelated crates even where the
 # types are structurally identical. Zakura Common 4.0 across the board here,
 # matching bin/zcli/Cargo.toml.
-orchard = { package = "zakura-orchard", version = "=4.0.0", default-features = false, features = ["backend-halo2"] }
+orchard = { package = "zakura-orchard", version = "=7.0.0-alpha.2", default-features = false, features = ["backend-halo2"] }
 zip32 = { version = "0.2", default-features = false }
-pasta_curves = { package = "zakura-pasta-curves", version = "=4.0.0" }
+pasta_curves = { package = "zakura-pasta-curves", version = "=7.0.0-alpha.2" }
 ff = "0.14"
 rand = "0.8"
 
