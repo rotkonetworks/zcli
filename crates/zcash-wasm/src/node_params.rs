@@ -17,17 +17,20 @@ use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parame
 
 /// NU6.3 "Ironwood" (active on mainnet since height 3,428,143).
 pub const NU6_3_BRANCH_ID: u32 = 0x37a5_165b;
-/// NU7 (ZIP 259).
+/// NU7 (ZIP 259, active on mainnet since height 3,543,405).
 pub const NU7_BRANCH_ID: u32 = 0x7719_0ad9;
+/// NU8 (unscheduled in compiled tables; learned dynamically from GetLightdInfo).
+pub const NU8_BRANCH_ID: u32 = 0x42e1_3092;
 
 /// Default expiry delta (blocks) before NU7 (ZIP 203), and from NU7 on
-/// (ZIP 218 raises it to 120 alongside the move to 25-second blocks).
+/// (ZIP 218 raises it to 120 alongside the move to 25-second blocks; NU8 keeps
+/// 25-second blocks).
 pub const EXPIRY_DELTA_PRE_NU7: u32 = 40;
 pub const EXPIRY_DELTA_NU7: u32 = 120;
 
 /// Default expiry delta (blocks) for a transaction built on `branch_id`.
 pub fn default_expiry_delta(branch_id: u32) -> u32 {
-    if branch_id == NU7_BRANCH_ID {
+    if branch_id == NU7_BRANCH_ID || branch_id == NU8_BRANCH_ID {
         EXPIRY_DELTA_NU7
     } else {
         EXPIRY_DELTA_PRE_NU7
@@ -43,23 +46,39 @@ pub fn expiry_height(branch_id: u32, target_height: u32) -> BlockHeight {
 pub struct NodeParams<P> {
     base: P,
     nu7: Option<BlockHeight>,
+    nu8: Option<BlockHeight>,
 }
 
 impl<P: Parameters> NodeParams<P> {
     /// Parameters for building at `target_height` on the chain whose branch
-    /// the node reports as `node_branch_id`. When the node reports NU7, NU7
-    /// counts as active from the base table's height or `target_height`,
-    /// whichever is lower. A node on NU6.3 while the table already has NU7
-    /// active still binds NU7, and the builders' mismatch guard refuses.
+    /// the node reports as `node_branch_id`.
+    ///
+    /// Allowlisted and forward-only:
+    /// - When the node reports NU7, NU7 counts as active from the base table's
+    ///   height or `target_height`, whichever is lower.
+    /// - When the node reports NU8, NU8 counts as active at `target_height`
+    ///   only when `target_height` strictly follows NU7's activation height.
+    /// - Every other branch report leaves the compiled table untouched, so the
+    ///   builders' mismatch guard refuses unknown or rolled-back branches.
     pub fn new(base: P, node_branch_id: u32, target_height: u32) -> Self {
         let base_nu7 = base.activation_height(NetworkUpgrade::Nu7);
+        let base_nu8 = base.activation_height(NetworkUpgrade::Nu8);
+        let target = BlockHeight::from(target_height);
         let nu7 = if node_branch_id == NU7_BRANCH_ID {
-            let target = BlockHeight::from(target_height);
             Some(base_nu7.map_or(target, |h| h.min(target)))
         } else {
             base_nu7
         };
-        Self { base, nu7 }
+        let nu8 = if node_branch_id == NU8_BRANCH_ID {
+            match (base_nu8, base_nu7) {
+                (Some(h), _) => Some(h.min(target)),
+                (None, Some(nu7_h)) if target > nu7_h => Some(target),
+                _ => None,
+            }
+        } else {
+            base_nu8
+        };
+        Self { base, nu7, nu8 }
     }
 }
 
@@ -71,6 +90,7 @@ impl<P: Parameters> Parameters for NodeParams<P> {
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
         match nu {
             NetworkUpgrade::Nu7 => self.nu7,
+            NetworkUpgrade::Nu8 => self.nu8,
             other => self.base.activation_height(other),
         }
     }
@@ -120,9 +140,34 @@ mod tests {
     }
 
     #[test]
+    fn node_reporting_nu8_past_nu7_makes_the_builder_bind_nu8() {
+        let main_nu7 = u32::from(MainNetwork.activation_height(NetworkUpgrade::Nu7).unwrap());
+        let p = NodeParams::new(MainNetwork, NU8_BRANCH_ID, main_nu7 + 1);
+        assert_eq!(branch(&p, main_nu7 + 1), NU8_BRANCH_ID);
+
+        let test_nu7 = u32::from(TestNetwork.activation_height(NetworkUpgrade::Nu7).unwrap());
+        let p = NodeParams::new(TestNetwork, NU8_BRANCH_ID, test_nu7 + 1);
+        assert_eq!(branch(&p, test_nu7 + 1), NU8_BRANCH_ID);
+    }
+
+    #[test]
+    fn node_reporting_nu8_at_or_before_nu7_is_not_activated_forward_only() {
+        let main_nu7 = u32::from(MainNetwork.activation_height(NetworkUpgrade::Nu7).unwrap());
+        for h in [main_nu7 - 1, main_nu7] {
+            let p = NodeParams::new(MainNetwork, NU8_BRANCH_ID, h);
+            assert_ne!(branch(&p, h), NU8_BRANCH_ID);
+        }
+        let test_nu7 = u32::from(TestNetwork.activation_height(NetworkUpgrade::Nu7).unwrap());
+        let p = NodeParams::new(TestNetwork, NU8_BRANCH_ID, test_nu7);
+        assert_eq!(branch(&p, test_nu7), NU7_BRANCH_ID);
+    }
+
+    #[test]
     fn expiry_delta_follows_the_branch() {
+        assert_eq!(u32::from(expiry_height(NU8_BRANCH_ID, 100)), 220);
         assert_eq!(u32::from(expiry_height(NU7_BRANCH_ID, 100)), 220);
         assert_eq!(u32::from(expiry_height(NU6_3_BRANCH_ID, 100)), 140);
+        assert_eq!(default_expiry_delta(NU8_BRANCH_ID), EXPIRY_DELTA_NU7);
         assert_eq!(default_expiry_delta(NU7_BRANCH_ID), EXPIRY_DELTA_NU7);
         assert_eq!(
             EXPIRY_DELTA_PRE_NU7,

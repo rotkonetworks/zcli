@@ -111,6 +111,7 @@ impl Schedule {
             NetworkUpgrade::Nu6_2,
             NetworkUpgrade::Nu6_3,
             NetworkUpgrade::Nu7,
+            NetworkUpgrade::Nu8,
         ];
         Self::from_upgrades(nus.iter().filter_map(|nu| {
             let h = match network {

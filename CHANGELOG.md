@@ -3,6 +3,29 @@
 Release notes for zcli, zclid and zidecar. Earlier releases (v0.9.0 and
 before) keep their notes in the annotated git tags (`git show v0.9.0`).
 
+## v0.12.0 - 2026-12-07
+
+Upgrade order: no required order. zidecar's `LightdInfo` additions are
+additive protobuf fields (15-18); no RPC was removed.
+
+### NU8 Phase 1
+
+- Zakura Common `7.0.0-alpha.2` + `zakura-pczt 0.2.0-alpha.1` + `frostito`
+  `common-7`: compiles in `BranchId::Nu8` (`0x42e13092`) with
+  `activation_height = None`.
+- `zafu-wasm`: extends `NodeParams` with allowlisted, forward-only NU8
+  activation past NU7, keeps 120-block default expiry delta for NU8, and
+  maps `BranchId::Nu8` to `orchard_v3()`. V5 and V6 sends remain valid under
+  NU8.
+- `zync-flyclient`: includes `NetworkUpgrade::Nu8` in `Schedule::compiled`.
+
+### zidecar
+
+- `GetLightdInfo`: adds `lightwallet-protocol` fields `donationAddress` (15),
+  `upgradeName` (16), `upgradeHeight` (17), and `lightwalletProtocolVersion`
+  (18), populating `upgradeName` and `upgradeHeight` from `zebrad`'s
+  `getblockchaininfo.upgrades`.
+
 ## v0.11.0 - 2026-11-12
 
 Upgrade order: no required order. zidecar's RPC changes are additive (a

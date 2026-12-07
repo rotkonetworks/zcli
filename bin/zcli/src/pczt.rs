@@ -283,7 +283,7 @@ fn cbor_read_uint(data: &[u8], offset: &mut usize) -> Result<u32, Error> {
 fn decode_ufvk(ufvk: &str) -> Result<([u8; 96], bool), Error> {
     use zcash_address::unified::{Container, Encoding, Ufvk};
 
-    let (network, ufvk) =
+    let (network, _revision, ufvk) =
         Ufvk::decode(ufvk).map_err(|e| Error::Other(format!("UFVK decode: {}", e)))?;
 
     // NU6.3 fork: Ufvk::decode now yields a zcash_protocol NetworkType.

@@ -17,8 +17,8 @@ tokio = { version = "1", features = ["full"] }
 # zidecar client + sync primitives
 zecli = { path = "../zcli", features = ["cli"] }
 zync-core = { path = "../../crates/zync-core", default-features = false }
-orchard = { package = "zakura-orchard", version = "=4.0.0", default-features = false, features = ["backend-halo2", "circuit"] }
-zcash_note_encryption = { package = "zakura-note-encryption", version = "=4.0.0" }
+orchard = { package = "zakura-orchard", version = "=7.0.0-alpha.2", default-features = false, features = ["backend-halo2", "circuit"] }
+zcash_note_encryption = { package = "zakura-note-encryption", version = "=7.0.0-alpha.2" }
 
 # crypto
 ed25519-consensus = "2"

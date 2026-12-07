@@ -221,7 +221,7 @@ pub fn frost_derive_ufvk(
     sk_hex: &str,
     mainnet: bool,
 ) -> Result<String, JsError> {
-    use zcash_address::unified::{Encoding, Fvk, Ufvk};
+    use zcash_address::unified::{Encoding, Fvk, Revision, Ufvk, Uitem};
     use zcash_protocol::consensus::NetworkType;
 
     let sk_bytes = parse_32(sk_hex, "fvk sk")?;
@@ -237,7 +237,7 @@ pub fn frost_derive_ufvk(
     // orchard fork. both share the 96-byte FVK wire format, so we cross the
     // type boundary by going through bytes + zcash_address::unified::Ufvk
     // (byte-tagged items), bypassing zcash_keys::UnifiedFullViewingKey.
-    let ufvk = Ufvk::try_from_items(vec![Fvk::Orchard(fvk.to_bytes())])
+    let ufvk = Ufvk::try_from_items(Revision::R0, vec![Uitem::Data(Fvk::Orchard(fvk.to_bytes()))])
         .map_err(|e| JsError::new(&format!("build UFVK: {e}")))?;
 
     let network = if mainnet {

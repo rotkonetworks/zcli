@@ -97,9 +97,9 @@ pub fn derive_address(
 ) -> Result<String, Error> {
     let raw = orchestrate::derive_address_raw(public_key_package_hex, diversifier_index)
         .map_err(|e| Error::Other(e.to_string()))?;
-    use zcash_address::unified::Encoding;
-    let items = vec![zcash_address::unified::Receiver::Orchard(raw)];
-    let ua = zcash_address::unified::Address::try_from_items(items)
+    use zcash_address::unified::{Encoding, Revision, Uitem};
+    let items = vec![Uitem::Data(zcash_address::unified::Receiver::Orchard(raw))];
+    let ua = zcash_address::unified::Address::try_from_items(Revision::R0, items)
         .map_err(|e| Error::Other(format!("UA construction: {}", e)))?;
     // NU6.3 fork: zcash_address::Network removed → zcash_protocol NetworkType.
     let network = zcash_protocol::consensus::NetworkType::Main;

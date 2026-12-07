@@ -1,6 +1,6 @@
 [package]
 name = "zidecar"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "MIT"
 description = "Zcash light server: lightwalletd-compatible, with FlyClient proofs over the ZIP-221 history tree"
@@ -35,7 +35,7 @@ prost-types = "0.13"
 
 # orchard tree — needed to compute the canonical orchard tree root
 # from zebrad's frontier hex (the "anchor" we sign + bind in the proof).
-orchard = { package = "zakura-orchard", version = "=4.0.0", default-features = false, features = ["backend-halo2"] }
+orchard = { package = "zakura-orchard", version = "=7.0.0-alpha.2", default-features = false, features = ["backend-halo2"] }
 incrementalmerkletree = { version = "0.8", features = ["legacy-api"] }
 
 # ZIP-221 history tree node types for the FlyClient index (see history.rs)

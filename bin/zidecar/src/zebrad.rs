@@ -403,6 +403,17 @@ impl BlockchainInfo {
             })
             .collect()
     }
+
+    /// Next pending network upgrade `(name, activation_height)` strictly above
+    /// `current_height`, matching lightwallet-protocol `LightdInfo.upgradeName`
+    /// and `upgradeHeight`. Returns `None` when no future upgrade is scheduled.
+    pub fn next_pending_upgrade(&self, current_height: u64) -> Option<(String, u64)> {
+        self.upgrades
+            .values()
+            .filter(|u| (u.activation_height as u64) > current_height && !u.name.is_empty())
+            .min_by_key(|u| u.activation_height)
+            .map(|u| (u.name.clone(), u.activation_height as u64))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -656,6 +667,29 @@ mod tests {
             consensus(r#"{"chaintip":"37a5165b","nextblock":""}"#).branch_for_new_tx(),
             "37a5165b"
         );
+    }
+
+    #[test]
+    fn next_pending_upgrade_picks_earliest_future_upgrade() {
+        let info: BlockchainInfo = serde_json::from_str(
+            r#"{
+                "chain": "main",
+                "blocks": 3600000,
+                "headers": 3600000,
+                "bestblockhash": "00",
+                "difficulty": 1.0,
+                "upgrades": {
+                    "77190ad9": {"name": "NU7", "activationheight": 3543405},
+                    "42e13092": {"name": "NU8", "activationheight": 3700000}
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            info.next_pending_upgrade(3_600_000),
+            Some(("NU8".to_string(), 3_700_000))
+        );
+        assert_eq!(info.next_pending_upgrade(3_700_000), None);
     }
 
     #[tokio::test]
