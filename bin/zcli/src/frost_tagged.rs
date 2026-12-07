@@ -96,10 +96,16 @@ pub fn vault_keys(
         .ok_or("the group key and the host's SK give no viewing key")?;
     let fvk_bytes = fvk.to_bytes();
     let raw = frost_spend::keys::derive_address(&fvk, 0).to_raw_address_bytes();
-    let ua = unified::Address::try_from_items(vec![unified::Receiver::Orchard(raw)])
+    let ua = unified::Address::try_from_items(
+        unified::Revision::R0,
+        vec![unified::Uitem::Data(unified::Receiver::Orchard(raw))],
+    )
         .map_err(|e| format!("unified address: {e}"))?
         .encode(&network);
-    let ufvk = unified::Ufvk::try_from_items(vec![unified::Fvk::Orchard(fvk_bytes)])
+    let ufvk = unified::Ufvk::try_from_items(
+        unified::Revision::R0,
+        vec![unified::Uitem::Data(unified::Fvk::Orchard(fvk_bytes))],
+    )
         .map_err(|e| format!("unified viewing key: {e}"))?
         .encode(&network);
     Ok((ua, ufvk, hex::encode(fvk_bytes)))

@@ -49,8 +49,8 @@ zync-flyclient = { path = "crates/zync-flyclient" }
 # generic over a ZF `frost-core` ciphersuite (see crates/frost-spend/src/nested.rs).
 # `bin/poker` (its own workspace now) still names the deleted crate: it pins
 # the last `osst` rev in its own manifest, not here.
-# Common 7 (pasta 7.0.0-alpha.2) needs frostito on common-7 until pushed.
-frostito = { path = "../frostito-common7", default-features = false }
+# Common 7 (pasta 7.0.0-alpha.2) needs frostito on branch common-7.
+frostito = { git = "https://github.com/penumbrafi/frostito", rev = "c12bc76f7ea5511fa1d270ae5f4c1c1e0bb808d8", default-features = false }
 
 
 [profile.release]

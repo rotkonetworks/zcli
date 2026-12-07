@@ -245,11 +245,11 @@ pub fn fvk_from_bytes(bytes: &[u8; 96]) -> Result<FullViewingKey, Error> {
 
 /// encode an orchard address as a unified address string
 pub fn encode_unified_address(addr: &orchard::Address, mainnet: bool) -> Result<String, Error> {
-    use zcash_address::unified::Encoding;
+    use zcash_address::unified::{Encoding, Revision, Uitem};
 
     let raw = addr.to_raw_address_bytes();
-    let items = vec![zcash_address::unified::Receiver::Orchard(raw)];
-    let ua = zcash_address::unified::Address::try_from_items(items)
+    let items = vec![Uitem::Data(zcash_address::unified::Receiver::Orchard(raw))];
+    let ua = zcash_address::unified::Address::try_from_items(Revision::R0, items)
         .map_err(|e| Error::Address(format!("UA construction: {}", e)))?;
     // NU6.3 fork: zcash_address::Network was removed in favour of
     // zcash_protocol::consensus::NetworkType (mirrors zcash-wasm/frost.rs).

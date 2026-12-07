@@ -2100,6 +2100,7 @@ dependencies = [
 [[package]]
 name = "frostito"
 version = "0.9.0"
+source = "git+https://github.com/penumbrafi/frostito?rev=c12bc76f7ea5511fa1d270ae5f4c1c1e0bb808d8#c12bc76f7ea5511fa1d270ae5f4c1c1e0bb808d8"
 dependencies = [
  "blake2b_simd",
  "frost-core 3.0.0",
@@ -7350,7 +7351,7 @@ dependencies = [
 
 [[package]]
 name = "zclid"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7378,7 +7379,7 @@ dependencies = [
 
 [[package]]
 name = "zecli"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -7537,7 +7538,7 @@ dependencies = [
 
 [[package]]
 name = "zidecar"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "ark-serialize",
