@@ -20,4 +20,5 @@ changes in `ZAFU-PATCHES.diff`: the public key type is exported so a peer key
 can be decoded, and the OS RNG moves to dev-dependencies so it builds for
 wasm32-unknown-unknown.
 
-Build: `./build-wasm.sh` (writes to zafu's `apps/extension/public/mike-wasm`).
+Build: `./build-wasm.sh [out-dir]` (default: a sibling zafu checkout's
+`packages/mike-wasm`).

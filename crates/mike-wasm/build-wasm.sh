@@ -1,9 +1,10 @@
 #!/bin/sh
-# build mike-wasm for the zafu extension (lazy-loaded, experiment-gated)
+# build mike-wasm into zafu's packages/mike-wasm (glue + .wasm; webpack emits the
+# .wasm as its own file, fetched only under the pqContacts experiment)
 # usage: ./build-wasm.sh [out-dir]
 set -e
 
-OUT_DIR="${1:-/steam/rotko/zafu/apps/extension/public/mike-wasm}"
+OUT_DIR="${1:-../../../zafu/packages/mike-wasm}"
 
 cd "$(dirname "$0")"
 # the zcli workspace config enables atomics/shared memory for the proving
