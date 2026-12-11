@@ -25,6 +25,7 @@ exclude = [
     "crates/pir-client",
     "crates/voting-wasm",
     "crates/mike-wasm",
+    "crates/falconed-wasm",
     "bin/poker",
     "bin/pokerbot",
 ]
