@@ -45,7 +45,7 @@ pub fn actions_for_pool(block: &CompactBlock, pool: Pool) -> &[CompactAction] {
 /// tree. A server that predates ironwood support returns the same empty string,
 /// which is why callers must not treat "empty" as "verified empty" at the
 /// anchor height — see `build_witnesses`.
-async fn tree_state_for_pool(
+pub(crate) async fn tree_state_for_pool(
     client: &ZidecarClient,
     pool: Pool,
     height: u32,
@@ -74,7 +74,7 @@ pub fn load_frontier_from_wallet(pool: Pool) -> (Option<(String, u32)>, u32) {
 }
 
 /// retry compact block fetch with backoff
-async fn retry_compact_blocks(
+pub(crate) async fn retry_compact_blocks(
     client: &ZidecarClient,
     start: u32,
     end: u32,
@@ -106,7 +106,9 @@ const BATCH_SIZE: u32 = 1000;
 ///
 /// Option encoding: 0x00 = None, 0x01 = Some followed by 32 bytes.
 /// CompactSize: 0x00-0xfc = 1 byte, 0xfd = u16 LE, 0xfe = u32 LE, 0xff = u64 LE.
-fn deserialize_tree(data: &[u8]) -> Result<CommitmentTree<MerkleHashOrchard, 32>, Error> {
+pub(crate) fn deserialize_tree(
+    data: &[u8],
+) -> Result<CommitmentTree<MerkleHashOrchard, 32>, Error> {
     if data.is_empty() {
         return Ok(CommitmentTree::empty());
     }
@@ -338,6 +340,19 @@ pub async fn build_witnesses(
     sync_height: u32,
 ) -> Result<(Anchor, Vec<MerklePath>), Error> {
     check_notes_pool(notes, pool)?;
+
+    // The note tree sync keeps answers without replaying anything. When it
+    // cannot (no tree, a note outside it) or disagrees with the network, fall
+    // through to the replay below, which needs nothing but the chain.
+    match crate::note_trees::witnesses(client, notes, anchor_height, pool, json).await {
+        Ok(Some(found)) => return Ok(found),
+        Ok(None) => {}
+        Err(e) => {
+            if !json {
+                eprintln!("{e}; replaying blocks for witnesses instead");
+            }
+        }
+    }
 
     // resolve frontier: cached > fetch at sync_height (single RPC, no position leak)
     let earliest_note_height = notes.iter().map(|n| n.block_height).min();

@@ -196,7 +196,7 @@ pub async fn send_ironwood(
     }
 
     if !json {
-        eprintln!("building merkle witnesses (replaying chain)...");
+        eprintln!("building merkle witnesses...");
     }
     let (anchor, paths) = witness::build_witnesses(
         &client,

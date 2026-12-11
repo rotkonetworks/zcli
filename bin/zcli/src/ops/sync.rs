@@ -441,6 +441,31 @@ async fn sync_inner(
         }
     };
 
+    // Note commitment trees, one per pool, ending at the block before `start`
+    // with exactly the leaves the position counters count. Each batch below is
+    // appended to them, so a spend reads witnesses locally (see note_trees).
+    let tree_want = start.saturating_sub(1);
+    let mut orchard_tree = crate::note_trees::prepare(
+        &client,
+        &wallet,
+        crate::wallet::Pool::Orchard,
+        tree_want,
+        position_counter,
+        json,
+    )
+    .await;
+    let mut ironwood_tree = crate::note_trees::prepare(
+        &client,
+        &wallet,
+        crate::wallet::Pool::Ironwood,
+        tree_want,
+        ironwood_position,
+        json,
+    )
+    .await;
+    // blocks at or above this get a checkpoint each (anchors near the tip)
+    let checkpoint_from = tip.saturating_sub(crate::note_trees::RECENT_CHECKPOINTS);
+
     // Output-weighted progress. Falls back to a plain block bar if the tree
     // states cannot be fetched: a progress bar must never fail a sync.
     let total_blocks = (tip - start + 1) as u64;
@@ -548,7 +573,28 @@ async fn sync_inner(
             batch_size = (batch_size * 2).clamp(BATCH_SIZE_MIN, BATCH_SIZE_MAX);
         }
 
+        // this batch's commitments, per pool, for the note trees
+        let orchard_batch_start = position_counter;
+        let ironwood_batch_start = ironwood_position;
+        let mut orchard_buf: Vec<u8> = Vec::new();
+        let mut ironwood_buf: Vec<u8> = Vec::new();
+        let notes_before = pending_notes.len();
+
         for block in &blocks {
+            if orchard_tree.is_some() {
+                crate::note_trees::encode_block(
+                    &mut orchard_buf,
+                    block.height,
+                    block.actions.iter().map(|a| &a.cmx),
+                );
+            }
+            if ironwood_tree.is_some() {
+                crate::note_trees::encode_block(
+                    &mut ironwood_buf,
+                    block.height,
+                    block.ironwood_actions.iter().map(|a| &a.cmx),
+                );
+            }
             for action in &block.actions {
                 if action.ciphertext.len() < 52 {
                     position_counter += 1;
@@ -654,8 +700,27 @@ async fn sync_inner(
             }
             expected_height = block.height + 1;
             last_folded_height = Some(block.height);
-
         }
+
+        let new_notes = &pending_notes[notes_before..];
+        crate::note_trees::append_batch(
+            &mut orchard_tree,
+            crate::wallet::Pool::Orchard,
+            orchard_batch_start,
+            &orchard_buf,
+            new_notes,
+            checkpoint_from,
+            json,
+        );
+        crate::note_trees::append_batch(
+            &mut ironwood_tree,
+            crate::wallet::Pool::Ironwood,
+            ironwood_batch_start,
+            &ironwood_buf,
+            new_notes,
+            checkpoint_from,
+            json,
+        );
 
         current = end + 1;
 
@@ -703,6 +768,20 @@ async fn sync_inner(
     for nf in &seen_nullifiers {
         wallet.mark_spent(nf).ok();
     }
+    // Trees first: a tree saved past a sync point that then fails to commit is
+    // rolled back to that sync point by the next `prepare`.
+    crate::note_trees::save_or_clear(
+        &wallet,
+        crate::wallet::Pool::Orchard,
+        orchard_tree.as_mut(),
+        json,
+    );
+    crate::note_trees::save_or_clear(
+        &wallet,
+        crate::wallet::Pool::Ironwood,
+        ironwood_tree.as_mut(),
+        json,
+    );
     wallet.commit_sync_point(tip, position_counter, ironwood_position)?;
 
     // cache tree frontier at sync height for fast witness building (no binary search).

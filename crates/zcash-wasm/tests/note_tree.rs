@@ -608,3 +608,41 @@ fn carry_marks_keeps_confirmed_shards() {
     assert_eq!(wrong.carry_marks(&old).unwrap(), 0);
     assert!(!wrong.is_marked(p0));
 }
+
+#[test]
+fn merkle_path_matches_replay_and_witness() {
+    let c = chain(5_000, 9);
+    let mut tree = NoteTreeCore::new(10);
+    tree.insert_frontier(&[], 999).unwrap();
+    let end = c.height_at_size(5_000);
+    let marks = [3u32, 2_500, 4_999];
+    tree.append_blocks(0, &c.encode(0, 5_000), &marks, end)
+        .unwrap();
+    let positions: Vec<u64> = marks.iter().map(|&p| p as u64).collect();
+    let (root, paths) = c.replay(5_000, &positions);
+    for (i, &p) in positions.iter().enumerate() {
+        let (path, r) = tree.merkle_path(p, end).unwrap();
+        assert_eq!(r, root);
+        assert_eq!(path.position(), paths[i].position());
+        assert_eq!(
+            path.auth_path()
+                .iter()
+                .map(|h| h.to_bytes())
+                .collect::<Vec<_>>(),
+            paths[i]
+                .auth_path()
+                .iter()
+                .map(|h| h.to_bytes())
+                .collect::<Vec<_>>()
+        );
+        // the root the path leads to from the leaf is the tree's root
+        assert_eq!(
+            path.root(ExtractedNoteCommitment::from_bytes(&c.cmxs[p as usize]).unwrap())
+                .to_bytes(),
+            root
+        );
+        assert_same(&tree, p, end, root, &paths[i]);
+    }
+    // no checkpoint at a height the tree never had
+    assert!(tree.merkle_path(3, 5).is_err());
+}
