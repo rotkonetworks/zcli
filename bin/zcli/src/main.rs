@@ -206,6 +206,64 @@ async fn run(cli: &Cli) -> Result<(), Error> {
             }
         },
         Command::Service { action } => match action {
+            ServiceAction::Faucet {
+                listen,
+                state,
+                interval,
+                trust_proxy,
+                payout,
+                ip_limit,
+                window,
+                address_cooldown,
+                public_daily_cap,
+                max_queue,
+                drip_token_file,
+                drip_default,
+                drip_account_daily,
+                drip_daily_cap,
+                explorer_tx_url,
+                memo,
+            } => {
+                let seed = load_seed(cli)?;
+                let taz = |name: &str, v: &str| {
+                    ops::faucet::parse_taz(v)
+                        .ok_or_else(|| Error::Other(format!("--{name}: {v:?} is not a TAZ amount")))
+                };
+                let drip_token = match drip_token_file {
+                    Some(p) => {
+                        let t = std::fs::read_to_string(p)
+                            .map_err(|e| Error::Other(format!("--drip-token-file {p}: {e}")))?;
+                        let t = t.trim().to_string();
+                        if t.len() < 32 {
+                            return Err(Error::Other("drip token must be at least 32 characters".into()));
+                        }
+                        Some(t)
+                    }
+                    None => None,
+                };
+                let cfg = ops::faucet::FaucetConfig {
+                    listen: *listen,
+                    state_path: std::path::PathBuf::from(state),
+                    endpoint: cli.endpoint.clone(),
+                    verify_endpoints: cli.verify_endpoints.clone(),
+                    mainnet,
+                    sync_interval_secs: *interval,
+                    trust_proxy: *trust_proxy,
+                    explorer_tx_url: explorer_tx_url.clone(),
+                    memo: memo.clone(),
+                    payout_zat: taz("payout", payout)?,
+                    ip_limit_zat: taz("ip-limit", ip_limit)?,
+                    window_secs: *window,
+                    address_cooldown_secs: *address_cooldown,
+                    public_daily_cap_zat: taz("public-daily-cap", public_daily_cap)?,
+                    max_queue: *max_queue,
+                    drip_token,
+                    drip_default_zat: taz("drip-default", drip_default)?,
+                    drip_account_daily_zat: taz("drip-account-daily", drip_account_daily)?,
+                    drip_daily_cap_zat: taz("drip-daily-cap", drip_daily_cap)?,
+                };
+                ops::faucet::run(cfg, &seed).await
+            }
             ServiceAction::Merchant { action } => cmd_merchant(cli, mainnet, action).await,
             ServiceAction::Board {
                 port,

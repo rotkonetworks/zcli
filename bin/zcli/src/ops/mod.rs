@@ -2,6 +2,7 @@ pub mod airgap;
 pub mod balance;
 pub mod bridge;
 pub mod export;
+pub mod faucet;
 pub mod license;
 pub mod merchant;
 pub mod migrate;

@@ -39,6 +39,7 @@ cli = [
     "dep:zync-core",
     "dep:anyhow",
     "dep:zafu-wasm",
+    "dep:axum",
     "dep:pczt",
     # Native-only: put zakura-halo2-proofs on its rayon backend, so proving an
     # ironwood bundle uses every core instead of one. Historically this was
@@ -52,6 +53,7 @@ cli = [
 ]
 
 [dependencies]
+axum = { version = "0.8", optional = true }
 # -- always available (pure crypto, wasm-safe) --
 
 # bip39 mnemonic
