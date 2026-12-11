@@ -58,7 +58,7 @@ jobs:
           # build keeps LTO bitcode). Pinned until vote-sdk builds it without.
           go-version: 1.27.3
           cache-dependency-path: vote-sdk/go.sum
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler jq
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y protobuf-compiler jq
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: voting-e2e-v1
