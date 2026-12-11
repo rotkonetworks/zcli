@@ -1,0 +1,24 @@
+[package]
+name = "mike-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT AND Apache-2.0"
+description = "MIKE post-quantum NIKE (RigorousMIKE level I) for zafu, built for wasm"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# vendored tensor-MIKE/mike_rs @ 29052e0 (Apache-2.0); see vendor/mike_rs/ZAFU-PATCHES.diff
+mike_rs = { path = "vendor/mike_rs", features = ["conservative_parameters"] }
+rand_core = "0.9"
+sha3 = "0.10.8"
+wasm-bindgen = "=0.2.129"
+zeroize = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

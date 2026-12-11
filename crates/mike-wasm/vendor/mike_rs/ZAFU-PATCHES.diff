@@ -1,0 +1,55 @@
+--- a/mike_rs/Cargo.toml	2026-12-11 18:00:53.146131129 +0700
++++ b/mike_rs/Cargo.toml	2026-12-11 17:58:05.852763133 +0700
+@@ -10,41 +10,11 @@
+ 
+ [dependencies]
+ fp2 = "0.5.1"
+-rand_core = { version = "0.9", features = ["os_rng"] }
++rand_core = "0.9"
+ sha3 = "0.10.8"
+ nist-drbg-rs = "0.1.3"
+ 
+ [dev-dependencies]
+-criterion = { version = "0.8" }
++rand_core = { version = "0.9", features = ["os_rng"] }
+ sha2 = "0.10.2"
+ num-bigint = "0.4.3"
+-
+-[[bench]]
+-name = "keygen_i"
+-path = "benches/keygen_i.rs"
+-harness = false
+-
+-[[bench]]
+-name = "keygen_iii"
+-path = "benches/keygen_iii.rs"
+-harness = false
+-
+-[[bench]]
+-name = "keygen_v"
+-path = "benches/keygen_v.rs"
+-harness = false
+-
+-[[bench]]
+-name = "shared_secret_i"
+-path = "benches/shared_secret_i.rs"
+-harness = false
+-
+-[[bench]]
+-name = "shared_secret_iii"
+-path = "benches/shared_secret_iii.rs"
+-harness = false
+-
+-[[bench]]
+-name = "shared_secret_v"
+-path = "benches/shared_secret_v.rs"
+-harness = false
+diff -ru a/mike_rs/src/mike/mod.rs b/mike_rs/src/mike/mod.rs
+--- a/mike_rs/src/mike/mod.rs	2026-12-11 18:00:53.146976054 +0700
++++ b/mike_rs/src/mike/mod.rs	2026-12-11 17:56:32.346375335 +0700
+@@ -14,3 +14,5 @@
+ pub const MIKE_I: MikeI = MikeI::new(&public_parameters::MIKE_I_PARAMS);
+ pub const MIKE_III: MikeIII = MikeIII::new(&public_parameters::MIKE_III_PARAMS);
+ pub const MIKE_V: MikeV = MikeV::new(&public_parameters::MIKE_V_PARAMS);
++pub use mike_impl::{MikeError, MikePublicKey};
++pub type MikeIPublicKey = MikePublicKey<crate::fields::MikeIFp2>;
