@@ -107,7 +107,7 @@ pub fn ring_vrf_prove(
 
     // generate the ring proof
     use ark_vrf::ring::Prover as _;
-    let proof = secret.prove(input, output, &[], &prover);
+    let proof = secret.prove(input, output, [], &prover);
 
     // serialize: [32-byte output | ring proof]
     let mut result = Vec::new();

@@ -6752,7 +6752,7 @@ pub fn transparent_address_from_ufvk(
     .map_err(|e| JsError::new(&format!("invalid UFVK: {}", e)))?;
 
     let account_pubkey = ufvk
-        .transparent()
+        .p2pkh()
         .ok_or_else(|| JsError::new("UFVK has no transparent component"))?;
 
     let external_ivk = account_pubkey
@@ -7904,7 +7904,7 @@ pub fn transparent_pubkey_from_ufvk(ufvk_str: &str, address_index: u32) -> Resul
     .map_err(|e| JsError::new(&format!("invalid UFVK: {}", e)))?;
 
     let account_pubkey = ufvk
-        .transparent()
+        .p2pkh()
         .ok_or_else(|| JsError::new("UFVK has no transparent component"))?;
 
     let child_index = NonHardenedChildIndex::from_index(address_index)
