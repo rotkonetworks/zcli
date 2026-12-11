@@ -21,6 +21,9 @@ pub mod frost_ceremony;
 pub mod frost_tagged;
 /// Standard ZF frostd relay transport, via ZF's own frost-client.
 pub mod frostd_transport;
+/// Per-pool note commitment trees kept by sync, so a spend reads its witness locally.
+#[cfg(feature = "cli")]
+pub mod note_trees;
 #[cfg(feature = "cli")]
 pub mod notes_export;
 #[cfg(feature = "cli")]

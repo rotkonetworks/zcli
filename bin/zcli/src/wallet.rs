@@ -92,6 +92,17 @@ fn zcli_dir() -> String {
 pub use zafu_wasm::Pool;
 
 /// (frontier key, frontier height key) for a pool's cached tree frontier
+const NOTE_TREE_CAP: &[u8] = b"cap";
+const NOTE_TREE_CHECKPOINTS: &[u8] = b"checkpoints";
+
+/// A pool's stored note tree: shard rows `(index, bytes)`, cap, checkpoints.
+#[derive(Default)]
+pub struct NoteTreeRows {
+    pub shards: Vec<(u64, Vec<u8>)>,
+    pub cap: Option<Vec<u8>>,
+    pub checkpoints: Option<Vec<u8>>,
+}
+
 fn frontier_keys(pool: Pool) -> (&'static [u8], &'static [u8]) {
     match pool {
         Pool::Orchard => (TREE_FRONTIER_KEY, TREE_FRONTIER_HEIGHT_KEY),
@@ -524,6 +535,80 @@ impl Wallet {
             .flush()
             .map_err(|e| Error::Wallet(format!("flush frontier: {}", e)))?;
         Ok(())
+    }
+
+    /// Stored rows of `pool`'s note commitment tree (see `crate::note_trees`):
+    /// shards by index, the cap, the checkpoints. Empty when none is stored.
+    pub fn note_tree_rows(&self, pool: Pool) -> Result<NoteTreeRows, Error> {
+        let t = self.note_tree_handle(pool)?;
+        let mut rows = NoteTreeRows::default();
+        for item in t.iter() {
+            let (k, v) = item.map_err(|e| Error::Wallet(format!("read note tree: {}", e)))?;
+            match k.as_ref() {
+                NOTE_TREE_CAP => rows.cap = Some(v.to_vec()),
+                NOTE_TREE_CHECKPOINTS => rows.checkpoints = Some(v.to_vec()),
+                [b's', idx @ ..] if idx.len() == 8 => {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(idx);
+                    rows.shards.push((u64::from_be_bytes(b), v.to_vec()));
+                }
+                _ => {}
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Apply one batch of note tree changes atomically. `rewrite` drops every
+    /// stored shard first (the tree was truncated).
+    pub fn write_note_tree(
+        &self,
+        pool: Pool,
+        rewrite: bool,
+        shards: &[(u64, Vec<u8>)],
+        cap: Option<&[u8]>,
+        checkpoints: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        let t = self.note_tree_handle(pool)?;
+        let mut batch = sled::Batch::default();
+        if rewrite {
+            for item in t.scan_prefix(b"s") {
+                let (k, _) = item.map_err(|e| Error::Wallet(format!("read note tree: {}", e)))?;
+                batch.remove(k);
+            }
+        }
+        for (idx, bytes) in shards {
+            let mut k = vec![b's'];
+            k.extend_from_slice(&idx.to_be_bytes());
+            batch.insert(k, bytes.as_slice());
+        }
+        if let Some(c) = cap {
+            batch.insert(NOTE_TREE_CAP, c);
+        }
+        if let Some(c) = checkpoints {
+            batch.insert(NOTE_TREE_CHECKPOINTS, c);
+        }
+        t.apply_batch(batch)
+            .map_err(|e| Error::Wallet(format!("write note tree: {}", e)))?;
+        t.flush()
+            .map_err(|e| Error::Wallet(format!("flush note tree: {}", e)))?;
+        Ok(())
+    }
+
+    /// Forget `pool`'s note tree; the next sync rebuilds it.
+    pub fn clear_note_tree(&self, pool: Pool) -> Result<(), Error> {
+        self.note_tree_handle(pool)?
+            .clear()
+            .map_err(|e| Error::Wallet(format!("clear note tree: {}", e)))
+    }
+
+    fn note_tree_handle(&self, pool: Pool) -> Result<sled::Tree, Error> {
+        let name = match pool {
+            Pool::Orchard => "note_tree_orchard",
+            Pool::Ironwood => "note_tree_ironwood",
+        };
+        self.db
+            .open_tree(name)
+            .map_err(|e| Error::Wallet(format!("open note tree: {}", e)))
     }
 
     /// get all unspent notes and total shielded balance

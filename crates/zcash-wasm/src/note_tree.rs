@@ -484,6 +484,24 @@ impl NoteTreeCore {
             .map_err(err("insert frontier"))
     }
 
+    /// Merkle path for the leaf at `position` as of the checkpoint at `height`,
+    /// as the orchard type a spend consumes, plus the root it leads to.
+    pub fn merkle_path(
+        &self,
+        position: u64,
+        height: u32,
+    ) -> Result<(MerklePath, [u8; 32]), String> {
+        let root = self
+            .root_at(height)?
+            .ok_or_else(|| format!("no checkpoint at {height}"))?;
+        let path = self
+            .tree
+            .witness_at_checkpoint_id(Position::from(position), &height)
+            .map_err(err("witness"))?
+            .ok_or_else(|| format!("no checkpoint at {height}"))?;
+        Ok((MerklePath::from(path), root))
+    }
+
     /// Migrate a legacy per-note IncrementalWitness. The witness must be at the
     /// tree size of the checkpoint at `height` (insert that frontier first).
     pub fn insert_witness(&mut self, witness: &[u8], height: u32) -> Result<(), String> {
