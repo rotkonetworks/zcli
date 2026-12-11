@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zcash Testnet Faucet</title>
+<meta name="description" content="Free testnet ZEC (TAZ) for Zcash builders. Mined and paid by Rotko Networks.">
+<style>
+  :root { --bg:#f7f7f5; --fg:#151515; --muted:#666; --line:#d9d9d4; --accent:#c4880c; --ok:#1d7a3a; --bad:#b3261e; --card:#fff; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111; --fg:#ececea; --muted:#9a9a96; --line:#2c2c2a; --accent:#f4b728; --ok:#5fc47e; --bad:#ff7b72; --card:#181818; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 ui-sans-serif, system-ui, sans-serif; }
+  main { max-width:620px; margin:0 auto; padding:48px 16px; }
+  h1 { font-size:28px; margin:0 0 4px; }
+  p { margin:0 0 16px; color:var(--muted); }
+  form { display:flex; gap:8px; margin:24px 0 8px; flex-wrap:wrap; }
+  input { flex:1 1 320px; min-width:0; padding:12px; border:1px solid var(--line); background:var(--card); color:var(--fg); font:14px ui-monospace, monospace; }
+  button { padding:12px 20px; border:0; background:var(--accent); color:#111; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  #msg { min-height:24px; font-size:14px; word-break:break-all; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:4px 16px; margin:32px 0; padding:16px; border:1px solid var(--line); background:var(--card); font-size:14px; }
+  dt { color:var(--muted); } dd { margin:0; }
+  a { color:var(--accent); }
+  footer { font-size:13px; color:var(--muted); margin-top:32px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Zcash testnet faucet</h1>
+  <p>Free testnet ZEC (TAZ) for building and testing. TAZ has no value. Mined on our own testnet node and paid from a shielded wallet.</p>
+  <form id="f">
+    <input id="addr" placeholder="utest1… or tm… address" autocomplete="off" spellcheck="false" required>
+    <button id="go" type="submit">Send TAZ</button>
+  </form>
+  <div id="msg"></div>
+  <dl id="st"><dt>Status</dt><dd>loading…</dd></dl>
+  <footer>
+    Agents: <code>GET /api/status</code>, <code>POST /api/claim {"address": "…"}</code>, <code>GET /api/claim/{id}</code>.
+    Need more TAZ for a project? Rotko Cloud customers get a daily allowance from their dashboard.
+  </footer>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+function row(k, v) { return '<dt>' + k + '</dt><dd>' + v + '</dd>'; }
+function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+let explorer = '';
+async function status() {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    explorer = s.explorerTxUrl || '';
+    $('st').innerHTML =
+      row('Status', s.ready ? '<span class="ok">ready</span>' : '<span class="bad">' + esc(s.reason || 'unavailable') + '</span>') +
+      row('Per claim', esc(s.payout) + ' TAZ, once per address and network per day') +
+      row('Left today', esc(s.capRemaining) + ' TAZ') +
+      row('Balance', esc(s.balance) + ' TAZ') +
+      row('Block', esc(s.chainHeight)) +
+      row('Paid', esc(s.paidCount) + ' claims');
+  } catch (e) { $('st').innerHTML = row('Status', '<span class="bad">unreachable</span>'); }
+}
+function show(cls, html) { $('msg').className = cls; $('msg').innerHTML = html; }
+async function follow(id) {
+  for (let i = 0; i < 120; i++) {
+    const c = await (await fetch('/api/claim/' + id)).json();
+    if (c.status === 'sent') {
+      const link = explorer ? ' <a href="' + esc(explorer.replace('{txid}', c.txid)) + '" target="_blank" rel="noopener">view</a>' : '';
+      show('ok', 'Sent ' + esc(c.amount) + ' TAZ. Transaction ' + esc(c.txid) + link);
+      status();
+      return;
+    }
+    if (c.status === 'failed' || c.status === 'review') { show('bad', 'The payout failed: ' + esc(c.error || c.status)); return; }
+    show('', 'Claim ' + esc(c.status) + '…');
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+$('f').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('go').disabled = true;
+  show('', 'Sending…');
+  try {
+    const r = await fetch('/api/claim', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: $('addr').value.trim() }) });
+    const d = await r.json();
+    if (r.status === 202) await follow(d.id); else show('bad', esc(d.message || d.error));
+  } catch (err) { show('bad', 'Could not reach the faucet.'); }
+  $('go').disabled = false;
+});
+status();
+setInterval(status, 30000);
+</script>
+</body>
+</html>

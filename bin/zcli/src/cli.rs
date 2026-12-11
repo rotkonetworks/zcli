@@ -418,6 +418,59 @@ pub enum ServiceAction {
         instant_threshold: u64,
     },
 
+    /// testnet faucet paid from this wallet: public claims plus a token-gated
+    /// drip for a trusted backend (per-account daily allowance)
+    Faucet {
+        /// HTTP listen address
+        #[arg(long, default_value = "127.0.0.1:8261")]
+        listen: std::net::SocketAddr,
+        /// claims state file (JSON)
+        #[arg(long, default_value = "faucet.json")]
+        state: String,
+        /// seconds between syncs when idle
+        #[arg(long, default_value_t = 20)]
+        interval: u64,
+        /// trust X-Real-IP from a loopback peer (a reverse proxy on this host)
+        #[arg(long)]
+        trust_proxy: bool,
+        /// TAZ per public claim
+        #[arg(long, default_value = "0.1")]
+        payout: String,
+        /// TAZ per IP (v6: per /64) per window
+        #[arg(long, default_value = "0.1")]
+        ip_limit: String,
+        /// rate-limit window, seconds
+        #[arg(long, default_value_t = 86_400)]
+        window: u64,
+        /// seconds before an address may claim again
+        #[arg(long, default_value_t = 86_400)]
+        address_cooldown: u64,
+        /// TAZ all public claims may take per 24 h
+        #[arg(long, default_value = "20")]
+        public_daily_cap: String,
+        /// most claims waiting to be paid
+        #[arg(long, default_value_t = 20)]
+        max_queue: usize,
+        /// file holding the bearer token that enables /api/drip
+        #[arg(long)]
+        drip_token_file: Option<String>,
+        /// TAZ per drip when the request names no amount
+        #[arg(long, default_value = "1")]
+        drip_default: String,
+        /// TAZ one account may drip per 24 h
+        #[arg(long, default_value = "5")]
+        drip_account_daily: String,
+        /// TAZ all drips may take per 24 h
+        #[arg(long, default_value = "200")]
+        drip_daily_cap: String,
+        /// transaction link template, {txid} is replaced
+        #[arg(long, default_value = "https://testnet.zcashexplorer.app/transactions/{txid}")]
+        explorer_tx_url: String,
+        /// memo on shielded payouts
+        #[arg(long, default_value = "testnet TAZ from Rotko")]
+        memo: String,
+    },
+
     /// show orchard tree info at a height (for --position)
     TreeInfo {
         /// block height

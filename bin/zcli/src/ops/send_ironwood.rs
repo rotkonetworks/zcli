@@ -114,6 +114,50 @@ pub async fn send_ironwood(
     mainnet: bool,
     json: bool,
 ) -> Result<(), Error> {
+    send_ironwood_excluding(
+        seed,
+        amount,
+        recipient,
+        memo,
+        endpoint,
+        fee_override,
+        dry_run,
+        mainnet,
+        json,
+        &std::collections::HashSet::new(),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// A broadcast send: its txid and the nullifiers of the notes it spent.
+#[derive(Debug, Clone)]
+pub struct SendOutcome {
+    pub txid: String,
+    pub spent_nullifiers: Vec<[u8; 32]>,
+    pub amount: u64,
+    pub fee: u64,
+}
+
+/// `send_ironwood` for a long-running sender (`zcli service faucet`): notes
+/// whose nullifier is in `exclude` are not selected. Until a sync sees a
+/// broadcast spend mined, the wallet still lists its notes as unspent; a
+/// sender that queues payouts passes the nullifiers of its in-flight sends
+/// here, so two payouts never pick the same note. Returns the outcome of a
+/// broadcast, None for a dry run.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_ironwood_excluding(
+    seed: &WalletSeed,
+    amount: u64,
+    recipient: &str,
+    memo: Option<&str>,
+    endpoint: &str,
+    fee_override: Option<u64>,
+    dry_run: bool,
+    mainnet: bool,
+    json: bool,
+    exclude: &std::collections::HashSet<[u8; 32]>,
+) -> Result<Option<SendOutcome>, Error> {
     // Parse BEFORE note selection and witness building: a bad address must not
     // cost the user a chain replay to discover.
     let parsed = zafu_wasm::parse_ironwood_recipient(recipient, mainnet).map_err(Error::Address)?;
@@ -139,6 +183,10 @@ pub async fn send_ironwood(
     let (selected, cached_frontier, sync_height) = {
         let wallet = Wallet::open(&Wallet::default_path())?;
         let (_balance, notes) = wallet.shielded_balance()?;
+        let notes: Vec<WalletNote> = notes
+            .into_iter()
+            .filter(|n| !exclude.contains(&n.nullifier))
+            .collect();
         let frontier = wallet.tree_frontier(Pool::Ironwood).ok().flatten();
         let sh = wallet.sync_height().unwrap_or(0);
 
@@ -254,10 +302,17 @@ pub async fn send_ironwood(
 
     if dry_run {
         report_dry_run(&built, json);
-        return Ok(());
+        return Ok(None);
     }
 
-    broadcast(&client, built, transparent, json).await
+    let (amount, fee) = (built.amount, built.fee);
+    let txid = broadcast(&client, built, transparent, json).await?;
+    Ok(Some(SendOutcome {
+        txid,
+        spent_nullifiers: selected.iter().map(|n| n.nullifier).collect(),
+        amount,
+        fee,
+    }))
 }
 
 /// Derive the spending key from the seed and drive the shared builder.
@@ -381,7 +436,7 @@ async fn broadcast(
     built: BuiltSend,
     transparent: bool,
     json: bool,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
     let result = client.send_transaction(built.tx_bytes).await?;
 
     if result.is_success() {
@@ -421,7 +476,7 @@ async fn broadcast(
             result.error_code, result.error_message
         )));
     }
-    Ok(())
+    Ok(result.txid)
 }
 
 #[cfg(test)]
