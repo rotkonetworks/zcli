@@ -17,6 +17,11 @@ pub use falconed::{SIGNATURE_SIZE as SIG_BYTES, VERIFYING_KEY_SIZE as PUBLIC_KEY
 /// Fresh bytes a signature needs from the caller.
 pub const ENTROPY_BYTES: usize = 48;
 
+/// The context every ZID signature is made under (falconed binds it, with the
+/// whole key, into both halves): a falconed signature made for anything else
+/// never verifies here.
+pub const ZID_CONTEXT: &[u8] = b"zafu-zid-v1";
+
 const SIGN_RNG_DOMAIN: &[u8] = b"zafu-falconed-sign-rng-v1";
 
 /// SHAKE256(domain || entropy) as the signing RNG.
@@ -80,7 +85,7 @@ impl FalconedKey {
             return Err(format!("falconed: signing needs {ENTROPY_BYTES} fresh bytes"));
         }
         self.inner
-            .sign_with_rng(&mut EntropyXof::new(entropy), message)
+            .sign_with_context(&mut EntropyXof::new(entropy), ZID_CONTEXT, message)
             .map(|s| s.to_bytes())
             .map_err(|e| format!("falconed: {e:?}"))
     }
@@ -118,7 +123,7 @@ pub fn verify_bytes(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool
     let (Ok(vk), Ok(sig)) = (VerifyingKey::from_bytes(pk), Signature::from_bytes(sig)) else {
         return false;
     };
-    vk.verify(message, &sig).is_ok()
+    vk.verify_with_context(ZID_CONTEXT, message, &sig).is_ok()
 }
 
 #[wasm_bindgen(js_name = falconedVerify)]
@@ -163,6 +168,24 @@ mod tests {
         assert!(!verify_bytes(&k.public, b"m", &fa));
         assert!(!verify_bytes(&k.public, b"m", &sig[..700]));
         assert!(!verify_bytes(&k.public[..900], b"m", &sig));
+    }
+
+    #[test]
+    fn only_zid_context_signatures_verify() {
+        // a plain falconed signature by the same key is not a ZID signature
+        struct Fixed;
+        impl rand_core::TryRng for Fixed {
+            type Error = core::convert::Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> { Ok(1) }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> { Ok(1) }
+            fn try_fill_bytes(&mut self, d: &mut [u8]) -> Result<(), Self::Error> { d.fill(1); Ok(()) }
+        }
+        impl rand_core::TryCryptoRng for Fixed {}
+        let k = FalconedKey::from_seed(&[7; 32]).unwrap();
+        let plain = k.inner.sign_with_rng(&mut Fixed, b"zid card").unwrap().to_bytes();
+        assert!(!verify_bytes(&k.public, b"zid card", &plain));
+        let zid = k.sign_bytes(b"zid card", &[1; 48]).unwrap();
+        assert!(verify_bytes(&k.public, b"zid card", &zid));
     }
 
     #[test]

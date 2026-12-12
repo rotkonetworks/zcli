@@ -7,11 +7,12 @@ integer code written to be constant-time.
 
 - `new FalconedKey(seed32)`: the key stays inside the wasm; `free()` zeroizes
 - `key.publicKey()`: 929 bytes, ed25519 (32) || Falcon-512 (897)
-- `key.sign(message, entropy48)`: 730 bytes, ed25519 (64) || Falcon-512 (666);
+- `key.sign(message, entropy48)`: 730 bytes, ed25519 (64) || Falcon-512 (666),
+  both halves over `zafu-zid-v1`, the whole key and the message;
   `entropy48` is fresh platform CSPRNG output for every signature
 - `falconedVerify(publicKey, message, signature)`: both halves, else false
 
-falconed is pinned by commit: its seed -> key derivation defines every ZID
+falconed is pinned by commit (5cc281e, the 2026-12 audit fixes): its seed -> key derivation defines every ZID
 identity. `derivation_vectors` freezes it here as well; a change there is a
 migration, never a re-pin.
 

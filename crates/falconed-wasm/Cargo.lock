@@ -57,6 +57,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.3.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -69,6 +70,7 @@ dependencies = [
  "chacha20",
  "cipher",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -208,11 +210,15 @@ dependencies = [
 [[package]]
 name = "falconed"
 version = "0.1.0"
-source = "git+https://github.com/rotkonetworks/falconed?rev=7acb321d59b6ce3f456d4f06cd0b7768ee90eba6#7acb321d59b6ce3f456d4f06cd0b7768ee90eba6"
+source = "git+https://github.com/rotkonetworks/falconed?rev=5cc281e35a872bb3c4365c7fad785929b3ead809#5cc281e35a872bb3c4365c7fad785929b3ead809"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "fn-dsa",
+ "fn-dsa-comm",
+ "fn-dsa-kgen",
+ "fn-dsa-sign",
+ "fn-dsa-vrfy",
  "ml-kem",
  "rand_core 0.10.1",
  "rand_core 0.6.4",
