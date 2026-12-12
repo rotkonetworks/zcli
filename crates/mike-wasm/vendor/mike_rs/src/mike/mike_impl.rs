@@ -131,6 +131,13 @@ impl<Fp: FqTrait, Fp2: Fp2Trait, const N: usize> MikePrivateKey<Fp, Fp2, N> {
     }
 }
 
+// zafu: the secret scalar is wiped when the key goes
+impl<Fp: FqTrait, Fp2: Fp2Trait, const N: usize> Drop for MikePrivateKey<Fp, Fp2, N> {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Mike<Fp: FqTrait, Fp2: Fp2Trait, const N: usize> {
     _phantom_fp: core::marker::PhantomData<Fp>,
@@ -211,8 +218,11 @@ impl<Fp: FqTrait, Fp2: Fp2Trait, const N: usize> Mike<Fp, Fp2, N> {
         &self,
         rng: &mut R,
     ) -> Result<(MikePublicKey<Fp2>, MikePrivateKey<Fp, Fp2, N>), MikeError> {
-        let scalar = self.generate_scalar(rng)?;
-        Ok(self.keygen_impl(&scalar))
+        let mut scalar = self.generate_scalar(rng)?;
+        let keys = self.keygen_impl(&scalar);
+        // zafu: the sampled scalar's own copy is wiped too
+        zeroize::Zeroize::zeroize(&mut scalar);
+        Ok(keys)
     }
 
     /// Generate a keypair using a AES-CTR-256 DRBG seeded with the provided value.

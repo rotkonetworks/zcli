@@ -53,3 +53,45 @@ diff -ru a/mike_rs/src/mike/mod.rs b/mike_rs/src/mike/mod.rs
  pub const MIKE_V: MikeV = MikeV::new(&public_parameters::MIKE_V_PARAMS);
 +pub use mike_impl::{MikeError, MikePublicKey};
 +pub type MikeIPublicKey = MikePublicKey<crate::fields::MikeIFp2>;
+
+zeroize: wipe the secret scalar (MikePrivateKey on drop, the sampled copy in keygen)
+--- a/mike_rs/Cargo.toml
++++ b/mike_rs/Cargo.toml
+@@ -13,6 +13,7 @@
+ rand_core = "0.9"
+ sha3 = "0.10.8"
+ nist-drbg-rs = "0.1.3"
++zeroize = "1"
+ 
+ [dev-dependencies]
+ rand_core = { version = "0.9", features = ["os_rng"] }
+--- a/mike_rs/src/mike/mike_impl.rs
++++ b/mike_rs/src/mike/mike_impl.rs
+@@ -131,6 +131,13 @@
+     }
+ }
+ 
++// zafu: the secret scalar is wiped when the key goes
++impl<Fp: FqTrait, Fp2: Fp2Trait, const N: usize> Drop for MikePrivateKey<Fp, Fp2, N> {
++    fn drop(&mut self) {
++        zeroize::Zeroize::zeroize(&mut self.secret);
++    }
++}
++
+ #[derive(Clone, Copy, Debug)]
+ pub struct Mike<Fp: FqTrait, Fp2: Fp2Trait, const N: usize> {
+     _phantom_fp: core::marker::PhantomData<Fp>,
+@@ -211,8 +218,11 @@
+         &self,
+         rng: &mut R,
+     ) -> Result<(MikePublicKey<Fp2>, MikePrivateKey<Fp, Fp2, N>), MikeError> {
+-        let scalar = self.generate_scalar(rng)?;
+-        Ok(self.keygen_impl(&scalar))
++        let mut scalar = self.generate_scalar(rng)?;
++        let keys = self.keygen_impl(&scalar);
++        // zafu: the sampled scalar's own copy is wiped too
++        zeroize::Zeroize::zeroize(&mut scalar);
++        Ok(keys)
+     }
+ 
+     /// Generate a keypair using a AES-CTR-256 DRBG seeded with the provided value.

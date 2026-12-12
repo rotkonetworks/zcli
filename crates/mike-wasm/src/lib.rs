@@ -12,10 +12,8 @@
 
 use mike_rs::mike::{MikeIPublicKey, MIKE_I};
 use rand_core::{CryptoRng, RngCore};
-use sha3::digest::{ExtendableOutput, Update, XofReader};
-use sha3::Shake256;
 use wasm_bindgen::prelude::*;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Bytes of an encoded public key.
 pub const PUBLIC_KEY_BYTES: usize = 96;
@@ -26,31 +24,63 @@ pub const SHARED_BYTES: usize = 32;
 
 const KEYGEN_DOMAIN: &[u8] = b"zafu-mike-r1-keygen-v1";
 
-/// SHAKE256(domain || seed) as an RNG, so the scalar is a fixed function of the seed.
-struct SeedXof(sha3::Shake256Reader);
+/// SHAKE256 rate in bytes.
+const RATE: usize = 136;
+
+/// SHAKE256(domain || seed) as an RNG, so the scalar is a fixed function of the
+/// seed. Our own sponge over keccak-f[1600] rather than sha3's reader: its state
+/// gives the scalar back (the permutation inverts), and this one is wiped on drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct SeedXof {
+    state: [u64; 25],
+    block: [u8; RATE],
+    at: usize,
+}
 
 impl SeedXof {
     fn new(seed: &[u8; SEED_BYTES]) -> Self {
-        let mut h = Shake256::default();
-        h.update(KEYGEN_DOMAIN);
-        h.update(seed);
-        Self(h.finalize_xof())
+        let mut x = Self { state: [0; 25], block: [0; RATE], at: RATE };
+        // one absorbed block: domain || seed || SHAKE padding (0x1f ... 0x80)
+        let mut msg = [0u8; RATE];
+        msg[..KEYGEN_DOMAIN.len()].copy_from_slice(KEYGEN_DOMAIN);
+        msg[KEYGEN_DOMAIN.len()..KEYGEN_DOMAIN.len() + SEED_BYTES].copy_from_slice(seed);
+        msg[KEYGEN_DOMAIN.len() + SEED_BYTES] ^= 0x1f;
+        msg[RATE - 1] ^= 0x80;
+        for (i, lane) in msg.chunks_exact(8).enumerate() {
+            x.state[i] ^= u64::from_le_bytes(lane.try_into().unwrap());
+        }
+        msg.zeroize();
+        x
+    }
+
+    fn squeeze(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            if self.at == RATE {
+                keccak::f1600(&mut self.state);
+                for (i, lane) in self.state[..RATE / 8].iter().enumerate() {
+                    self.block[i * 8..i * 8 + 8].copy_from_slice(&lane.to_le_bytes());
+                }
+                self.at = 0;
+            }
+            *b = self.block[self.at];
+            self.at += 1;
+        }
     }
 }
 
 impl RngCore for SeedXof {
     fn next_u32(&mut self) -> u32 {
         let mut b = [0u8; 4];
-        self.0.read(&mut b);
+        self.squeeze(&mut b);
         u32::from_le_bytes(b)
     }
     fn next_u64(&mut self) -> u64 {
         let mut b = [0u8; 8];
-        self.0.read(&mut b);
+        self.squeeze(&mut b);
         u64::from_le_bytes(b)
     }
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.0.read(dest);
+        self.squeeze(dest);
     }
 }
 
@@ -134,6 +164,26 @@ mod tests {
         pk[5] ^= 1;
         assert!(shared_secret(&a, &pk).is_err());
         assert!(public_key(&[0u8; 31]).is_err());
+    }
+
+    /// The sponge is SHAKE256(domain || seed), byte for byte, over several blocks.
+    #[test]
+    fn seed_stream_is_shake256() {
+        use sha3::digest::{ExtendableOutput, Update, XofReader};
+        let seed = [7u8; 32];
+        let mut want = [0u8; 500];
+        let mut h = sha3::Shake256::default();
+        h.update(KEYGEN_DOMAIN);
+        h.update(&seed);
+        h.finalize_xof().read(&mut want);
+        let mut got = [0u8; 500];
+        let mut x = SeedXof::new(&seed);
+        x.fill_bytes(&mut got[..3]);
+        x.fill_bytes(&mut got[3..200]);
+        x.fill_bytes(&mut got[200..]);
+        assert_eq!(got, want);
+        x.zeroize();
+        assert!(x.state.iter().all(|&l| l == 0) && x.block.iter().all(|&b| b == 0));
     }
 
     /// Frozen: changing these changes every contact's key. Never edit.
