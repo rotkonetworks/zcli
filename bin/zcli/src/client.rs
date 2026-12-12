@@ -60,6 +60,7 @@ pub fn parse_branch_id(s: &str) -> Option<u32> {
 #[derive(Debug, Clone)]
 pub struct Utxo {
     pub address: String,
+    /// Internal (wire) byte order, as an `OutPoint` holds it.
     pub txid: [u8; 32],
     pub output_index: u32,
     pub script: Vec<u8>,
@@ -123,6 +124,35 @@ pub struct SendResult {
 impl SendResult {
     pub fn is_success(&self) -> bool {
         self.error_code == 0 || rejection_means_already_accepted(&self.error_message)
+    }
+}
+
+/// zidecar's native `GetAddressUtxos` passes zebrad's `getaddressutxos` hex
+/// through, which is display order; an outpoint needs internal order. Spending
+/// the display bytes names a UTXO that does not exist, and zebra drops the
+/// transaction after queueing it ("could not find transparent input UTXO").
+fn native_utxo_txid(display: &[u8]) -> [u8; 32] {
+    let mut txid = [0u8; 32];
+    if display.len() == 32 {
+        txid.copy_from_slice(display);
+        txid.reverse();
+    }
+    txid
+}
+
+#[cfg(test)]
+mod native_utxo_txid_tests {
+    #[test]
+    fn display_order_becomes_internal_order() {
+        // testnet 1a3f6ddb..6193: zebrad's hex, then the outpoint bytes zebra
+        // found when the shield spent it
+        let display =
+            hex::decode("1a3f6ddb4ce84c5cf2a6557da8f7dbe2d1444b2f48008c5303ba6fbcbf6d6193")
+                .unwrap();
+        assert_eq!(
+            hex::encode(super::native_utxo_txid(&display)),
+            "93616dbfbc6fba03538c00482f4b44d1e2dbf7a87d55a6f25c4ce84cdb6d3f1a"
+        );
     }
 }
 
@@ -448,19 +478,13 @@ impl ZidecarClient {
         Ok(resp
             .utxos
             .into_iter()
-            .map(|u| {
-                let mut txid = [0u8; 32];
-                if u.txid.len() == 32 {
-                    txid.copy_from_slice(&u.txid);
-                }
-                Utxo {
-                    address: u.address,
-                    txid,
-                    output_index: u.output_index,
-                    script: u.script,
-                    value_zat: u.value_zat,
-                    height: u.height,
-                }
+            .map(|u| Utxo {
+                txid: native_utxo_txid(&u.txid),
+                address: u.address,
+                output_index: u.output_index,
+                script: u.script,
+                value_zat: u.value_zat,
+                height: u.height,
             })
             .collect())
     }
