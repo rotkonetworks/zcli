@@ -331,6 +331,8 @@ fn pczt_from(
         consensus_branch_id: branch,
         lock_time: 0,
         expiry_height: BlockHeight::from_u32(0),
+        fee: zcash_protocol::value::Zatoshis::ZERO,
+        zip233_amount: zcash_protocol::value::Zatoshis::ZERO,
         transparent: None,
         pq_transparent: None,
         sapling: None,
@@ -351,7 +353,7 @@ fn shielding_pczt_with(acct: &LedgerAccount, ironwood: bool, with_ovk: bool) -> 
     use transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
     let pubkey = acct
         .ufvk
-        .transparent()
+        .p2pkh()
         .unwrap()
         .derive_address_pubkey(TransparentKeyScope::EXTERNAL, NonHardenedChildIndex::ZERO)
         .unwrap();

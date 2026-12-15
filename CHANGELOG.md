@@ -3,6 +3,22 @@
 Release notes for zcli, zclid and zidecar. Earlier releases (v0.9.0 and
 before) keep their notes in the annotated git tags (`git show v0.9.0`).
 
+## v0.13.0 - 2026-12-15
+
+Upgrade order: no required order. No RPC was removed.
+
+### NU8 final crates
+
+- Upgrades the Zakura Common stack from `7.0.0-alpha.2` to final **`7.0.0`**
+  (`zakura-zcash-script 0.0.4`, `zakura-pczt 0.2.0-rc.3`, `frostito`
+  `common-7` `8252b3b`), locking in final ZIP 248 constants and compiled NU8
+  activation heights (mainnet `3,685,000`, testnet `4,726,000`).
+- `zafu-wasm` / `bin/zcli`: updates Orchard `finalize_io` and
+  `apply_binding_signature` calls for `SignatureDigests`, and keeps
+  `NodeParams` forward-only past NU7 when NU8 is compiled in.
+- `zync-flyclient` / `zidecar`: compiles mainnet NU8 (`3,685,000`) into
+  `Schedule::compiled`.
+
 ## v0.12.0 - 2026-12-07
 
 Upgrade order: no required order. zidecar's `LightdInfo` additions are

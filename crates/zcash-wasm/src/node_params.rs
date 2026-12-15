@@ -19,7 +19,7 @@ use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parame
 pub const NU6_3_BRANCH_ID: u32 = 0x37a5_165b;
 /// NU7 (ZIP 259, active on mainnet since height 3,543,405).
 pub const NU7_BRANCH_ID: u32 = 0x7719_0ad9;
-/// NU8 (unscheduled in compiled tables; learned dynamically from GetLightdInfo).
+/// NU8 (mainnet 3,685,000; testnet 4,726,000; also learned dynamically for staging chains).
 pub const NU8_BRANCH_ID: u32 = 0x42e1_3092;
 
 /// Default expiry delta (blocks) before NU7 (ZIP 203), and from NU7 on
@@ -71,9 +71,9 @@ impl<P: Parameters> NodeParams<P> {
         };
         let nu8 = if node_branch_id == NU8_BRANCH_ID {
             match (base_nu8, base_nu7) {
-                (Some(h), _) => Some(h.min(target)),
+                (Some(h), Some(nu7_h)) if target > nu7_h => Some(h.min(target)),
                 (None, Some(nu7_h)) if target > nu7_h => Some(target),
-                _ => None,
+                _ => base_nu8,
             }
         } else {
             base_nu8

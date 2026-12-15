@@ -219,12 +219,14 @@ mod tests {
         assert_eq!(last.branch_id, future);
         assert_eq!(last.version, NodeVersion::V3);
         assert!(!last.commits_root_directly());
-        // mainnet NU7 (3,543,405 since Common 4.0) sits between NU6.3 and it
+        // mainnet NU7 (3,543,405) and NU8 (3,685,000) sit between NU6.3 and it
         let nu63 = s.activated_at(crate::IRONWOOD_ACTIVATION_HEIGHT).unwrap();
         assert_eq!(nu63.end, Some(3_543_405));
         let nu7 = s.activated_at(3_543_405).unwrap();
-        assert_eq!(nu7.end, Some(4_000_000));
-        assert_eq!(s.before(&last), Some(nu7));
+        assert_eq!(nu7.end, Some(3_685_000));
+        let nu8 = s.activated_at(3_685_000).unwrap();
+        assert_eq!(nu8.end, Some(4_000_000));
+        assert_eq!(s.before(&last), Some(nu8));
         assert_eq!(s.epochs().first().unwrap().branch_id, HEARTWOOD);
     }
 }
