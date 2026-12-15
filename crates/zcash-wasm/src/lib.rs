@@ -3081,7 +3081,7 @@ pub fn build_unsigned_transaction(
 
     // --- finalize IO (signs dummies, computes bsk) ---
     pczt_bundle
-        .finalize_io(sighash, rng)
+        .finalize_io(sighash.into(), rng)
         .map_err(|e| JsError::new(&format!("finalize_io: {}", e)))?;
 
     // --- extract alphas for real (non-dummy) spend actions ---

@@ -595,12 +595,12 @@ fn padded_proofs_are_rejected_before_checking_leaves() {
 
 // ---------------------------------------------------------------- upgrades
 
-/// The newest known mainnet epoch (NU7 at 3,543,405 since Common 4.0) with `n`
+/// The newest known mainnet epoch (NU8 at 3,685,000 since Common 7.0) with `n`
 /// blocks, then an upgrade this build has never heard of.
 fn newest_then_unknown(n: u64, unknown_branch: u32, tip_leaves: u64) -> (SynthEpoch, SynthEpoch) {
-    const NU7: u32 = 3_543_405;
-    let old = synth_epoch(NU7, n, [4u8; 32], 11);
-    let activation = NU7 + n as u32 + 1;
+    const NU8: u32 = 3_685_000;
+    let old = synth_epoch(NU8, n, [4u8; 32], 11);
+    let activation = NU8 + n as u32 + 1;
     let new = synth_epoch_in(
         Epoch::new(activation, unknown_branch, None),
         tip_leaves,

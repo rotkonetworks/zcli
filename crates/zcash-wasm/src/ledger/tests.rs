@@ -54,7 +54,7 @@ impl Parameters for PreNu6_3TestNetwork {
 
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
         match nu {
-            NetworkUpgrade::Nu6_3 | NetworkUpgrade::Nu7 => None,
+            NetworkUpgrade::Nu6_3 | NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => None,
             _ => Some(BlockHeight::from_u32(1)),
         }
     }
@@ -251,6 +251,8 @@ fn shielded_pczt(
         consensus_branch_id: branch,
         lock_time: 0,
         expiry_height: BlockHeight::from_u32(0),
+        fee: zcash_protocol::value::Zatoshis::ZERO,
+        zip233_amount: zcash_protocol::value::Zatoshis::ZERO,
         transparent: None,
         pq_transparent: None,
         sapling: None,
@@ -719,6 +721,8 @@ fn a_pczt_that_was_not_io_finalized_is_refused_before_the_device() {
         consensus_branch_id: BranchId::Nu6_3,
         lock_time: 0,
         expiry_height: BlockHeight::from_u32(0),
+        fee: zcash_protocol::value::Zatoshis::ZERO,
+        zip233_amount: zcash_protocol::value::Zatoshis::ZERO,
         transparent: None,
         pq_transparent: None,
         sapling: None,
@@ -1013,8 +1017,8 @@ impl Parameters for Nu63TestNet {
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
         match nu {
             NetworkUpgrade::Nu6_3 => Some(BlockHeight::from_u32(10)),
-            // stays NU6.3: mainnet schedules NU7 at 3,543,405 since Common 4.0
-            NetworkUpgrade::Nu7 => None,
+            // stays NU6.3: mainnet schedules NU7 at 3,543,405 and NU8 at 3,685,000
+            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => None,
             _ => MainNetwork.activation_height(nu),
         }
     }

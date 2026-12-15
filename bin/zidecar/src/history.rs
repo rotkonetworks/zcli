@@ -782,17 +782,19 @@ mod tests {
                 "4dec4df0": {"name": "NU6.1", "activationheight": 3146400, "status": "active"},
                 "5437f330": {"name": "NU6.2", "activationheight": 3364600, "status": "active"},
                 "37a5165b": {"name": "NU6.3", "activationheight": 3428143, "status": "active"},
-                "deadbeef": {"name": "NU7", "activationheight": 3600000, "status": "pending"}
+                "77190ad9": {"name": "NU7", "activationheight": 3543405, "status": "active"},
+                "42e13092": {"name": "NU8", "activationheight": 3685000, "status": "active"},
+                "deadbeef": {"name": "NU9", "activationheight": 3800000, "status": "pending"}
             }
         }"#;
         let info: crate::zebrad::BlockchainInfo = serde_json::from_str(json).unwrap();
         let s = Schedule::from_upgrades(info.upgrade_schedule());
         assert_eq!(s.epochs().first().unwrap().activation, 903_000);
         assert_eq!(s.at(1_700_000).unwrap().branch_id, 0xc2d6_d0b4);
-        assert_eq!(s.at(3_500_000).unwrap().end, Some(3_600_000));
-        let nu7 = s.at(3_600_001).unwrap();
-        assert_eq!(nu7.branch_id, 0xdead_beef);
-        assert!(!nu7.commits_root_directly());
+        assert_eq!(s.at(3_700_000).unwrap().end, Some(3_800_000));
+        let nu9 = s.at(3_800_001).unwrap();
+        assert_eq!(nu9.branch_id, 0xdead_beef);
+        assert!(!nu9.commits_root_directly());
 
         // an index on mainnet takes it, since it knows at least as much
         let index = HistoryIndex::new(
@@ -802,7 +804,7 @@ mod tests {
         .unwrap();
         index.refresh_schedule(info.upgrade_schedule());
         assert_eq!(
-            index.schedule().at(3_600_001).unwrap().branch_id,
+            index.schedule().at(3_800_001).unwrap().branch_id,
             0xdead_beef
         );
         // and keeps the compiled list when a node reports nothing
@@ -864,8 +866,13 @@ mod tests {
             .map(|e| (e.activation, e.branch_id))
             .filter(|(h, _)| *h <= a)
             .collect();
-        let mut upgraded = known.clone();
+        let mut upgraded: Vec<(u32, u32)> = Schedule::compiled(Network::Mainnet)
+            .epochs()
+            .iter()
+            .map(|e| (e.activation, e.branch_id))
+            .collect();
         upgraded.push((next, 0xdead_beef));
+        upgraded.sort_by_key(|(h, _)| *h);
         let schedule = Schedule::from_upgrades(upgraded.clone());
 
         let dir = std::env::temp_dir().join(format!("zidecar-history-{}", std::process::id()));

@@ -713,7 +713,7 @@ pub fn build_pczt_and_qr(
     };
 
     pczt_bundle
-        .finalize_io(sighash, rng)
+        .finalize_io(sighash.into(), rng)
         .map_err(|e| Error::Transaction(format!("finalize_io: {}", e)))?;
 
     // NU6.3 fork: ProvingKey::build takes an OrchardCircuitVersion.
@@ -789,8 +789,8 @@ pub fn complete_pczt_tx(mut state: PcztState, orchard_sigs: &[[u8; 64]]) -> Resu
     // apply binding signature
     let rng = OsRng10;
     let authorized = bundle
-        .apply_binding_signature(state.sighash, rng)
-        .ok_or_else(|| Error::Transaction("binding signature verification failed".into()))?;
+        .apply_binding_signature(state.sighash.into(), rng)
+        .map_err(|e| Error::Transaction(format!("binding signature verification failed: {e:?}")))?;
 
     // serialize v5 transaction
     let mut tx_bytes = Vec::new();
