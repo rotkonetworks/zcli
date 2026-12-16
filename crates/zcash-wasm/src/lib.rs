@@ -12,6 +12,8 @@ mod flyclient;
 mod frost;
 /// THORChain deposits: unsigned t->t with an OP_RETURN, signed by `SpendKeys`.
 mod transparent_send;
+/// NU8 post-quantum transparent pool (Bonsai / ZIP 248 v7): derivation, shielding, and sends.
+pub mod pq_transparent;
 pub use frost::inspect_pczt_outputs_core;
 /// Hot signing inside the zcash worker, split from proving.
 mod hot_sign;

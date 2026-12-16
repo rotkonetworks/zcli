@@ -68,8 +68,8 @@ zcash_note_encryption = { package = "zakura-note-encryption", version = "=7.0.0"
 # zcash_primitives 0.28 + sapling-crypto 0.7 + orchard 0.14 line up with the
 # Released librustzcash workspace (NU6.3 is upstream as of these versions)
 # coords the zigner valar spike consumes. Required for `pczt` V6 interop.
-zcash_primitives = { package = "zakura-primitives", version = "=7.0.0", default-features = false, features = ["non-standard-fees", "transparent-inputs"] }
-zcash_transparent = { package = "zakura-transparent", version = "=7.0.0", default-features = false, features = ["transparent-inputs"] }
+zcash_primitives = { package = "zakura-primitives", version = "=7.0.0", default-features = false, features = ["non-standard-fees", "transparent-inputs", "circuits", "wallet"] }
+zcash_transparent = { package = "zakura-transparent", version = "=7.0.0", default-features = false, features = ["transparent-inputs", "std"] }
 
 # Partially-Created Zcash Transaction (PCZT) construction.
 # Pinned to the same librustzcash fork branch that zigner's valar spike
@@ -81,6 +81,8 @@ pczt = { package = "zakura-pczt", version = "=0.2.0-rc.3", default-features = fa
 # required because pczt's prover/io-finalizer code paths reference
 # sapling::pczt::ProverError / Prover even when the tx has no sapling actions.
 sapling = { package = "zakura-sapling-crypto", version = "=7.0.0", default-features = false, features = ["circuit"] }
+bls12_381 = { package = "zakura-bls12-381", version = "=7.0.0", default-features = false, features = ["alloc"] }
+jubjub = { package = "zakura-jubjub", version = "=7.0.0", default-features = false, features = ["alloc"] }
 
 # key derivation
 bip39 = { version = "2.0", features = ["rand", "zeroize"] }
