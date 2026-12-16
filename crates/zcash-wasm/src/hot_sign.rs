@@ -226,4 +226,63 @@ impl SpendKeys {
             .collect::<Result<Vec<_>, JsError>>()?;
         complete_shielding_transaction(unsigned_tx_hex, &serde_json::Value::from(sigs).to_string())
     }
+
+    /// Derive this account's NU8 Bonsai PQ transparent address (`tu1...` / `tutest1...`).
+    pub fn bonsai_address(&self) -> Result<JsValue, JsError> {
+        let info = crate::pq_transparent::derive_bonsai_address_core(
+            &*self.seed,
+            self.account.into(),
+            self.mainnet,
+        )
+        .map_err(|e| JsError::new(&e))?;
+        serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Build, prove, and sign a v7 NU8 PQ transparent -> Ironwood shielding transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_pq_shielding_tx(
+        &self,
+        utxos_json: &str,
+        recipient_address: &str,
+        target_height: u32,
+        expected_branch_id: u32,
+        memo_hex: Option<String>,
+    ) -> Result<JsValue, JsError> {
+        crate::pq_transparent::build_pq_shielding_tx_from_seed(
+            &*self.seed,
+            self.account.into(),
+            utxos_json,
+            recipient_address,
+            target_height,
+            expected_branch_id,
+            self.mainnet,
+            memo_hex,
+        )
+    }
+
+    /// Build, prove, and sign a v7 NU8 Ironwood shielded -> PQ transparent (`tu1...` / `tutest1...`) transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_ironwood_to_pq_tx(
+        &self,
+        ironwood_notes_json: &str,
+        recipient_pq_address: &str,
+        amount: u64,
+        ironwood_anchor_hex: &str,
+        ironwood_merkle_paths_json: &str,
+        target_height: u32,
+        expected_branch_id: u32,
+    ) -> Result<JsValue, JsError> {
+        crate::pq_transparent::build_ironwood_to_pq_tx_from_seed(
+            &*self.seed,
+            self.account.into(),
+            ironwood_notes_json,
+            recipient_pq_address,
+            amount,
+            ironwood_anchor_hex,
+            ironwood_merkle_paths_json,
+            target_height,
+            expected_branch_id,
+            self.mainnet,
+        )
+    }
 }
