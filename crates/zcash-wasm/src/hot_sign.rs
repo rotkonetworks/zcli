@@ -249,7 +249,7 @@ impl SpendKeys {
         memo_hex: Option<String>,
     ) -> Result<JsValue, JsError> {
         crate::pq_transparent::build_pq_shielding_tx_from_seed(
-            &*self.seed,
+            &self.seed,
             self.account.into(),
             utxos_json,
             recipient_address,
@@ -273,7 +273,7 @@ impl SpendKeys {
         expected_branch_id: u32,
     ) -> Result<JsValue, JsError> {
         crate::pq_transparent::build_ironwood_to_pq_tx_from_seed(
-            &*self.seed,
+            &self.seed,
             self.account.into(),
             ironwood_notes_json,
             recipient_pq_address,

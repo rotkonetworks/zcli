@@ -418,6 +418,7 @@ pub fn build_pq_shielding_tx_core<P: Parameters>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pq_shielding_tx_from_seed(
     seed: &[u8; 64],
     account_index: u32,
@@ -483,7 +484,7 @@ pub fn build_pq_shielding_tx(
 ) -> Result<JsValue, JsError> {
     let seed = seed_from_phrase(seed_phrase).map_err(|e| JsError::new(&e))?;
     build_pq_shielding_tx_from_seed(
-        &*seed,
+        &seed,
         account_index,
         utxos_json,
         recipient_address,
@@ -714,7 +715,7 @@ pub fn build_ironwood_to_pq_tx(
 ) -> Result<JsValue, JsError> {
     let seed = seed_from_phrase(seed_phrase).map_err(|e| JsError::new(&e))?;
     build_ironwood_to_pq_tx_from_seed(
-        &*seed,
+        &seed,
         account_index,
         ironwood_notes_json,
         recipient_pq_address,
