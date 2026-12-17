@@ -4142,6 +4142,9 @@ fn verifying_key_for(
 /// the PCZT's own tx version + consensus branch so that proofs made with
 /// the historical circuit (pre-NU6.2 branches) still verify.
 pub fn extract_signed_tx_from_pczt_bytes(pczt_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if crate::pq_transparent::is_pczt_v3(pczt_bytes) {
+        return crate::pq_transparent::extract_v7_pczt_bytes(pczt_bytes);
+    }
     use orchard::circuit::OrchardCircuitVersion;
     use zcash_protocol::consensus::BranchId;
 
@@ -5388,6 +5391,31 @@ pub fn build_ironwood_send_pczt(
 ) -> Result<JsValue, JsError> {
     let _ = account_index; // UFVK is already account-scoped; kept for parity.
 
+    // NU8 PQ transparent recipient (`tu1...` / `tutest1...`): build a ZIP 374
+    // PCZT v3 (TxVersion::V7) instead of V6. Memos cannot be delivered to
+    // transparent outputs.
+    let trimmed_recipient = recipient.trim();
+    if trimmed_recipient.starts_with("tu1") || trimmed_recipient.starts_with("tutest1") {
+        if memo_hex.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+            return Err(JsError::new(
+                "a memo cannot be delivered to a transparent address",
+            ));
+        }
+        return crate::pq_transparent::build_v7_pq_send_pczt_js(
+            ufvk_str,
+            ironwood_notes_json,
+            trimmed_recipient,
+            amount,
+            fee,
+            ironwood_anchor_hex,
+            ironwood_merkle_paths_json,
+            target_height,
+            expected_branch_id,
+            mainnet,
+            expiry_delta,
+        );
+    }
+
     // Recipient: a unified/orchard address (value stays in the ironwood pool)
     // OR a transparent address (z->t withdrawal, e.g. to an exchange), decided
     // by the address encoding. Error is address-free.
@@ -5719,6 +5747,14 @@ pub fn complete_orchard_pczt(
 #[wasm_bindgen]
 pub fn pczt_has_ironwood_actions(pczt_hex: &str) -> Result<bool, JsError> {
     let bytes = hex_decode(pczt_hex).ok_or_else(|| JsError::new("invalid pczt hex"))?;
+    if crate::pq_transparent::is_pczt_v3(&bytes) {
+        let pczt = crate::pq_transparent::parse_pczt_v3_any_network(&bytes)
+            .map_err(|e| JsError::new(&e))?;
+        return Ok(pczt
+            .ironwood_bundle()
+            .map_err(|e| JsError::new(&format!("ironwood_bundle: {e:?}")))?
+            .is_some_and(|b| !b.actions().is_empty()));
+    }
     let pczt = pczt::Pczt::parse(&bytes)
         .map_err(|e| JsError::new(&format!("pczt parse failed: {:?}", e)))?;
     Ok(!pczt.ironwood().actions().is_empty())
@@ -5822,6 +5858,11 @@ pub fn complete_ironwood_pczt_core(
 #[wasm_bindgen]
 pub fn redact_pczt_compact(pczt_hex: &str) -> Result<String, JsError> {
     let bytes = hex_decode(pczt_hex).ok_or_else(|| JsError::new("invalid pczt hex"))?;
+    if crate::pq_transparent::is_pczt_v3(&bytes) {
+        // PCZT v3 for the device is already built unproven and compact.
+        crate::pq_transparent::parse_pczt_v3_any_network(&bytes).map_err(|e| JsError::new(&e))?;
+        return Ok(pczt_hex.to_string());
+    }
     let pczt = pczt::Pczt::parse(&bytes)
         .map_err(|e| JsError::new(&format!("pczt parse failed: {:?}", e)))?;
 
@@ -5905,6 +5946,12 @@ pub fn apply_signature_contributions_inner(
     use orchard::primitives::redpallas;
 
     let bytes = hex_decode(pczt_hex).ok_or_else(|| "invalid pczt hex".to_string())?;
+    if crate::pq_transparent::is_pczt_v3(&bytes) {
+        let contributions: Vec<serde_json::Value> = serde_json::from_str(contributions_json)
+            .map_err(|e| format!("failed to parse contributions JSON: {}", e))?;
+        let updated = crate::pq_transparent::apply_v7_pczt_signatures(&bytes, &contributions)?;
+        return Ok(hex_encode(&updated));
+    }
     let pczt = pczt::Pczt::parse(&bytes).map_err(|e| format!("pczt parse failed: {:?}", e))?;
 
     let contributions: Vec<serde_json::Value> = serde_json::from_str(contributions_json)

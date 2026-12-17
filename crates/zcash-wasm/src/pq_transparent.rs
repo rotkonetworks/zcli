@@ -209,6 +209,42 @@ fn seed_from_phrase(seed_phrase: &str) -> Result<Zeroizing<[u8; 64]>, String> {
     Ok(Zeroizing::new(mnemonic.to_seed("")))
 }
 
+/// Derive a pocket's NU8 Bonsai PQ transparent address (`tu1...` / `tutest1...`)
+/// from a 40-byte Bonsai public key hex string (no seed needed - for Zigner watch-only wallets).
+pub fn bonsai_address_from_pubkey_core(
+    pubkey_hex: &str,
+    mainnet: bool,
+) -> Result<BonsaiAddressInfo, String> {
+    let raw =
+        hex_decode(pubkey_hex.trim()).ok_or_else(|| "invalid bonsai pubkey hex".to_string())?;
+    let pk: [u8; bonsai::PUBLIC_KEY_BYTES] = raw.as_slice().try_into().map_err(|_| {
+        format!(
+            "bonsai public key must be {} bytes",
+            bonsai::PUBLIC_KEY_BYTES
+        )
+    })?;
+    let commitment = single_key::commitment(ParameterSet::Bonsai, &pk)
+        .map_err(|e| format!("bonsai commitment: {e}"))?;
+    let network = if mainnet {
+        NetworkType::Main
+    } else {
+        NetworkType::Test
+    };
+    let address = pq_lookup::encode(network, PqReceiver::new(PqScheme::Bonsai, commitment));
+    Ok(BonsaiAddressInfo {
+        address,
+        public_key_hex: hex_encode(&pk),
+        commitment_hex: hex_encode(&commitment),
+    })
+}
+
+#[wasm_bindgen]
+pub fn bonsai_address_from_pubkey(pubkey_hex: &str, mainnet: bool) -> Result<JsValue, JsError> {
+    let info =
+        bonsai_address_from_pubkey_core(pubkey_hex, mainnet).map_err(|e| JsError::new(&e))?;
+    serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
+}
+
 /// Derive a pocket's NU8 Bonsai PQ transparent address (`tu1...` / `tutest1...`).
 #[wasm_bindgen]
 pub fn derive_bonsai_address(
@@ -728,6 +764,580 @@ pub fn build_ironwood_to_pq_tx(
     )
 }
 
+/// True when `bytes` carries a ZIP 374 PCZT v3 header (`PCZT\x03\x00\x00\x00`).
+pub fn is_pczt_v3(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && &bytes[..8] == b"PCZT\x03\x00\x00\x00"
+}
+
+/// Parse a ZIP 374 PCZT v3 by matching its `coin_type` against Mainnet then Testnet.
+pub fn parse_pczt_v3_any_network(bytes: &[u8]) -> Result<pczt::v3::Pczt, String> {
+    match pczt::v3::Pczt::parse_on_device(bytes, NetworkType::Main) {
+        Ok(p) => Ok(p),
+        Err(pczt::v3::Error::WrongNetwork) => {
+            pczt::v3::Pczt::parse_on_device(bytes, NetworkType::Test)
+                .map_err(|e| format!("pczt v3 parse failed: {e:?}"))
+        }
+        Err(e) => Err(format!("pczt v3 parse failed: {e:?}")),
+    }
+}
+
+/// Apply compact spend-auth signature contributions to a ZIP 374 PCZT v3.
+pub fn apply_v7_pczt_signatures(
+    pczt_bytes: &[u8],
+    contributions: &[serde_json::Value],
+) -> Result<Vec<u8>, String> {
+    let mut pczt = parse_pczt_v3_any_network(pczt_bytes)?;
+    for (i, contrib) in contributions.iter().enumerate() {
+        let pool = contrib
+            .get("pool")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("contribution[{i}]: missing pool"))?;
+        let action_index: usize = contrib
+            .get("action_index")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .ok_or_else(|| format!("contribution[{i}]: missing action_index"))?;
+        let signature_hex = contrib
+            .get("signature_hex")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("contribution[{i}]: missing signature_hex"))?;
+        let raw = hex_decode(signature_hex)
+            .ok_or_else(|| format!("contribution[{i}]: invalid signature hex"))?;
+        let arr: [u8; 64] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| format!("contribution[{i}]: signature must be 64 bytes"))?;
+        match pool {
+            "orchard" => pczt
+                .apply_orchard_signature(action_index, arr)
+                .map_err(|e| format!("apply_orchard_signature[{action_index}]: {e:?}"))?,
+            "ironwood" => pczt
+                .apply_ironwood_signature(action_index, arr)
+                .map_err(|e| format!("apply_ironwood_signature[{action_index}]: {e:?}"))?,
+            _ => return Err(format!("contribution[{i}]: unknown pool '{pool}'")),
+        }
+    }
+    Ok(pczt.serialize())
+}
+
+/// Finalize and extract a broadcast-ready V7 transaction from a signed ZIP 374 PCZT v3.
+pub fn extract_v7_pczt_bytes(pczt_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let pczt = parse_pczt_v3_any_network(pczt_bytes)?;
+    let finalized = pczt
+        .finalize()
+        .map_err(|e| format!("pczt v3 finalize failed: {e:?}"))?;
+    let tx = finalized
+        .extract()
+        .map_err(|e| format!("pczt v3 extract failed: {e:?}"))?;
+    let mut raw = Vec::new();
+    tx.write(&mut raw)
+        .map_err(|e| format!("v7 tx serialize failed: {e}"))?;
+    Ok(raw)
+}
+
+/// Combine a wallet-retained proven PCZT v3 with a cold-signed PCZT v3 (e.g.
+/// Zigner's Bonsai PQ or Ironwood signatures), finalize, and extract V7 tx bytes.
+pub fn combine_and_extract_v7_pczt_bytes(
+    retained_bytes: &[u8],
+    signed_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let retained = parse_pczt_v3_any_network(retained_bytes)?;
+    let signed = parse_pczt_v3_any_network(signed_bytes)?;
+    let combined = retained
+        .combine(signed)
+        .map_err(|e| format!("pczt v3 combine failed: {e:?}"))?;
+    let finalized = combined
+        .finalize()
+        .map_err(|e| format!("pczt v3 finalize failed: {e:?}"))?;
+    let tx = finalized
+        .extract()
+        .map_err(|e| format!("pczt v3 extract failed: {e:?}"))?;
+    let mut raw = Vec::new();
+    tx.write(&mut raw)
+        .map_err(|e| format!("v7 tx serialize failed: {e}"))?;
+    Ok(raw)
+}
+
+#[wasm_bindgen]
+pub fn combine_and_extract_v7_pczt(
+    retained_hex: &str,
+    signed_hex: &str,
+) -> Result<String, JsError> {
+    let retained =
+        hex_decode(retained_hex).ok_or_else(|| JsError::new("invalid retained pczt hex"))?;
+    let signed = hex_decode(signed_hex).ok_or_else(|| JsError::new("invalid signed pczt hex"))?;
+    let tx_bytes =
+        combine_and_extract_v7_pczt_bytes(&retained, &signed).map_err(|e| JsError::new(&e))?;
+    Ok(hex_encode(&tx_bytes))
+}
+
+pub struct V7PcztPair {
+    /// Unproven PCZT v3 for the cold signer (small QR payload; full effects + reviewable outputs).
+    pub device_pczt: Vec<u8>,
+    /// Proven PCZT v3 retained by the wallet for signature merge/combine and extraction.
+    pub retained_pczt: Vec<u8>,
+    pub action_count: u32,
+    pub fee_zat: u64,
+    pub output_zat: u64,
+    pub input_count: usize,
+    pub expiry_height: u32,
+}
+
+/// Build an unsigned ZIP 374 PCZT v3 spending shielded Ironwood notes to a
+/// PQ transparent address (`tu1...` / `tutest1...`), for cold signing (Zigner).
+#[allow(clippy::too_many_arguments)]
+pub fn build_v7_pq_send_pczt_core<P: Parameters>(
+    base_params: P,
+    fvk: &orchard::keys::FullViewingKey,
+    prepared: Vec<(orchard::Note, orchard::tree::MerklePath)>,
+    recipient_pq_address: &str,
+    amount_zat: u64,
+    fee_zat: u64,
+    ironwood_anchor: orchard::tree::Anchor,
+    target_height: u32,
+    expected_branch_id: u32,
+    expiry_delta: u32,
+) -> Result<V7PcztPair, String> {
+    if prepared.is_empty() {
+        return Err("at least one Ironwood note is required".into());
+    }
+    let params = NodeParams::new(base_params, expected_branch_id, target_height);
+    require_nu8_branch(&params, target_height, expected_branch_id)?;
+
+    let resolved_expiry = crate::resolve_pczt_expiry_height(target_height, Some(expiry_delta))?;
+    let parsed = pq_lookup::parse(recipient_pq_address, params.network_type())
+        .map_err(|e| format!("invalid PQ transparent address: {e}"))?;
+    let pq_params = ParameterSet::from_address_scheme(parsed.scheme())
+        .ok_or_else(|| "unsupported PQ transparent address scheme".to_string())?;
+    let commitment = *parsed.commitment();
+
+    let total_in: u64 = prepared
+        .iter()
+        .try_fold(0u64, |acc, (n, _)| acc.checked_add(n.value().inner()))
+        .ok_or_else(|| "Ironwood input total overflows u64".to_string())?;
+
+    type FeError = <zip317::FeeRule as FeeRule>::Error;
+    let fee_rule = zip317::FeeRule::standard();
+    let input_count = prepared.len();
+    let min_fee = fee_rule
+        .fee_required_with_pq(
+            &params,
+            BlockHeight::from(target_height),
+            [],
+            [],
+            [PqTxOut::SERIALIZED_SIZE],
+            0,
+            0,
+            0,
+            input_count.max(2),
+        )
+        .map_err(|e| format!("fee calculation: {e:?}"))?
+        .into_u64();
+    let fee = fee_zat.max(min_fee);
+
+    if total_in < amount_zat.saturating_add(fee) {
+        return Err(format!(
+            "insufficient Ironwood balance: {total_in} zat < {} zat + {fee} zat fee",
+            amount_zat
+        ));
+    }
+    let change_zat = total_in - amount_zat - fee;
+
+    let mut builder = Builder::new(
+        params,
+        BlockHeight::from(target_height),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: Some(ironwood_anchor),
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    )
+    .with_expiry_height(BlockHeight::from(resolved_expiry));
+
+    builder
+        .propose_version::<FeError>(TxVersion::V7)
+        .map_err(|e| format!("propose_version(V7): {e:?}"))?;
+
+    for (note, path) in prepared {
+        builder
+            .add_ironwood_spend::<FeError>(fvk.clone(), note, path)
+            .map_err(|e| format!("add_ironwood_spend: {e:?}"))?;
+    }
+
+    let pay_amount =
+        Zatoshis::from_u64(amount_zat).map_err(|_| "invalid payment amount".to_string())?;
+    builder
+        .add_transparent_pq_output::<FeError>(pq_params, &commitment, pay_amount)
+        .map_err(|e| format!("add_transparent_pq_output: {e:?}"))?;
+
+    if change_zat > 0 {
+        let change_addr = fvk.address_at(0u64, orchard::keys::Scope::Internal);
+        let internal_ovk = Some(fvk.to_ovk(orchard::keys::Scope::Internal));
+        let change_amount =
+            Zatoshis::from_u64(change_zat).map_err(|_| "invalid change amount".to_string())?;
+        builder
+            .add_ironwood_output::<FeError>(
+                internal_ovk,
+                change_addr,
+                change_amount,
+                MemoBytes::empty(),
+            )
+            .map_err(|e| format!("add_ironwood_output (change): {e:?}"))?;
+    }
+
+    let fixed_fee = zcash_primitives::transaction::fees::fixed::FeeRule::non_standard(
+        Zatoshis::from_u64(fee).map_err(|_| "invalid fee".to_string())?,
+    );
+    let pczt_result = builder
+        .build_for_pczt(OsRng10, &fixed_fee)
+        .map_err(|e| format!("build_for_pczt(V7): {e:?}"))?;
+    let mut pczt =
+        pczt::v3::Pczt::from_parts(pczt_result.pczt_parts, BlockHeight::from(target_height))
+            .map_err(|e| format!("pczt::v3::Pczt::from_parts: {e:?}"))?;
+    pczt.finalize_io()
+        .map_err(|e| format!("pczt v3 finalize_io: {e:?}"))?;
+
+    let action_count = pczt
+        .ironwood_bundle()
+        .map_err(|e| format!("ironwood_bundle: {e:?}"))?
+        .map_or(0, |b| b.actions().len() as u32);
+    let device_pczt = pczt.serialize();
+
+    crate::with_proving_key_for(orchard::circuit::OrchardCircuitVersion::PostNu6_3, |pk| {
+        pczt.prove(pk)
+    })
+    .map_err(|e| format!("pczt v3 prove: {e}"))?;
+    let retained_pczt = pczt.serialize();
+
+    Ok(V7PcztPair {
+        device_pczt,
+        retained_pczt,
+        action_count,
+        fee_zat: fee,
+        output_zat: amount_zat,
+        input_count,
+        expiry_height: resolved_expiry,
+    })
+}
+
+/// JS wrapper matching `ironwood_send_pczt_js`'s exact output shape when
+/// `build_ironwood_send_pczt` targets a `tu1...` / `tutest1...` PQ address.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_v7_pq_send_pczt_js(
+    ufvk_str: &str,
+    ironwood_notes_json: &str,
+    recipient_pq_address: &str,
+    amount: u64,
+    fee: u64,
+    ironwood_anchor_hex: &str,
+    ironwood_merkle_paths_json: &str,
+    target_height: u32,
+    expected_branch_id: u32,
+    mainnet: bool,
+    expiry_delta: Option<u32>,
+) -> Result<JsValue, JsError> {
+    use zcash_keys::keys::UnifiedFullViewingKey;
+
+    let expiry_delta = expiry_delta
+        .unwrap_or_else(|| crate::node_params::default_expiry_delta(expected_branch_id));
+    let fvk = {
+        let ufvk = if mainnet {
+            UnifiedFullViewingKey::decode(&MainNetwork, ufvk_str)
+        } else {
+            UnifiedFullViewingKey::decode(&TestNetwork, ufvk_str)
+        }
+        .map_err(|e| JsError::new(&format!("invalid UFVK: {e}")))?;
+        ufvk.orchard()
+            .ok_or_else(|| JsError::new("UFVK has no orchard component"))?
+            .clone()
+    };
+
+    let notes: Vec<SpendableNote> = serde_json::from_str(ironwood_notes_json)
+        .map_err(|e| JsError::new(&format!("invalid ironwood_notes_json: {e}")))?;
+    let merkle_paths: Vec<MerklePathInfo> = serde_json::from_str(ironwood_merkle_paths_json)
+        .map_err(|e| JsError::new(&format!("invalid ironwood_merkle_paths_json: {e}")))?;
+    let prepared = prepare_ironwood_spends(&fvk, &notes, &merkle_paths)?;
+
+    let anchor_arr: [u8; 32] = hex_decode(ironwood_anchor_hex)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| JsError::new("invalid anchor hex"))?;
+    let anchor = Option::from(orchard::tree::Anchor::from_bytes(anchor_arr))
+        .ok_or_else(|| JsError::new("invalid anchor"))?;
+
+    let pair = if mainnet {
+        build_v7_pq_send_pczt_core(
+            Nu63Activated {
+                inner: MainNetwork,
+                nu6_3_from: BlockHeight::from(target_height),
+            },
+            &fvk,
+            prepared,
+            recipient_pq_address,
+            amount,
+            fee,
+            anchor,
+            target_height,
+            expected_branch_id,
+            expiry_delta,
+        )
+    } else {
+        build_v7_pq_send_pczt_core(
+            Nu63Activated {
+                inner: TestNetwork,
+                nu6_3_from: BlockHeight::from(target_height),
+            },
+            &fvk,
+            prepared,
+            recipient_pq_address,
+            amount,
+            fee,
+            anchor,
+            target_height,
+            expected_branch_id,
+            expiry_delta,
+        )
+    }
+    .map_err(|e| JsError::new(&e))?;
+
+    #[derive(Serialize)]
+    struct SummaryOut {
+        orchard_actions: usize,
+        ironwood_actions: usize,
+        transparent_inputs: usize,
+        outputs: Vec<(String, u64)>,
+        fee_zat: Option<u64>,
+    }
+
+    #[derive(Serialize)]
+    struct Out {
+        pczt_hex: String,
+        retained_pczt_hex: String,
+        summary: SummaryOut,
+        action_count: u32,
+        sighash: String,
+        alphas: Vec<String>,
+        spend_indices: Vec<u32>,
+        expiry_height: u32,
+    }
+
+    serde_wasm_bindgen::to_value(&Out {
+        pczt_hex: hex_encode(&pair.device_pczt),
+        retained_pczt_hex: hex_encode(&pair.retained_pczt),
+        summary: SummaryOut {
+            orchard_actions: 0,
+            ironwood_actions: pair.action_count as usize,
+            transparent_inputs: 0,
+            outputs: vec![(recipient_pq_address.to_string(), pair.output_zat)],
+            fee_zat: Some(pair.fee_zat),
+        },
+        action_count: pair.action_count,
+        sighash: String::new(),
+        alphas: Vec::new(),
+        spend_indices: Vec::new(),
+        expiry_height: pair.expiry_height,
+    })
+    .map_err(|e| JsError::new(&format!("serialization failed: {e}")))
+}
+
+/// Build an unsigned ZIP 374 PCZT v3 shielding Bonsai PQ transparent UTXOs into
+/// a shielded Ironwood address, for cold signing on Zigner.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pq_shielding_pczt_core<P: Parameters>(
+    base_params: P,
+    bonsai_pubkey: &[u8; bonsai::PUBLIC_KEY_BYTES],
+    utxos: &[PqTransparentUtxo],
+    recipient: orchard::Address,
+    target_height: u32,
+    expected_branch_id: u32,
+    memo: MemoBytes,
+) -> Result<V7PcztPair, String> {
+    if utxos.is_empty() {
+        return Err("PQ shielding requires at least one UTXO".into());
+    }
+    let params = NodeParams::new(base_params, expected_branch_id, target_height);
+    require_nu8_branch(&params, target_height, expected_branch_id)?;
+
+    let commitment = single_key::commitment(ParameterSet::Bonsai, bonsai_pubkey)
+        .map_err(|e| format!("bonsai commitment: {e}"))?;
+    let expected_addr = pq_lookup::encode(
+        params.network_type(),
+        PqReceiver::new(PqScheme::Bonsai, commitment),
+    );
+
+    let mut parsed_inputs = Vec::with_capacity(utxos.len());
+    let mut total_in: u64 = 0;
+    for (i, u) in utxos.iter().enumerate() {
+        if let Some(addr) = &u.address {
+            if addr != &expected_addr {
+                return Err(format!(
+                    "PQ UTXO {i} does not belong to this account's Bonsai address"
+                ));
+            }
+        }
+        let mut txid_bytes: [u8; 32] = hex_decode(&u.txid)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| format!("PQ UTXO {i}: invalid txid hex"))?;
+        txid_bytes.reverse();
+        let value =
+            Zatoshis::from_u64(u.value).map_err(|_| format!("PQ UTXO {i}: invalid value"))?;
+        total_in = total_in
+            .checked_add(u.value)
+            .ok_or_else(|| "PQ input total overflows u64".to_string())?;
+        parsed_inputs.push((
+            OutPoint::new(txid_bytes, u.vout),
+            PqTxOut::new(value, ParameterSet::Bonsai, commitment),
+        ));
+    }
+
+    let fee = zip317_pq_shielding_fee(parsed_inputs.len());
+    if total_in <= fee {
+        return Err(format!(
+            "insufficient PQ transparent funds: total {total_in} zat does not cover fee {fee} zat"
+        ));
+    }
+    let output_zat = total_in - fee;
+    let resolved_expiry = expiry_height(expected_branch_id, target_height);
+
+    type FeError = <zip317::FeeRule as FeeRule>::Error;
+    let mut builder = Builder::new(
+        params,
+        BlockHeight::from(target_height),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: Some(orchard::tree::Anchor::empty_tree()),
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    )
+    .with_expiry_height(resolved_expiry);
+
+    builder
+        .propose_version::<FeError>(TxVersion::V7)
+        .map_err(|e| format!("propose_version(V7): {e:?}"))?;
+
+    for (outpoint, coin) in parsed_inputs {
+        builder
+            .add_transparent_pq_input_external::<FeError>(bonsai_pubkey, outpoint, coin)
+            .map_err(|e| format!("add_transparent_pq_input_external: {e:?}"))?;
+    }
+
+    let shielded_amount =
+        Zatoshis::from_u64(output_zat).map_err(|_| "invalid shielded output value".to_string())?;
+    builder
+        .add_ironwood_output::<FeError>(None, recipient, shielded_amount, memo)
+        .map_err(|e| format!("add_ironwood_output: {e:?}"))?;
+
+    let fee_rule = zip317::FeeRule::standard();
+    let pczt_result = builder
+        .build_for_pczt(OsRng10, &fee_rule)
+        .map_err(|e| format!("build_for_pczt(V7 shield): {e:?}"))?;
+    let mut pczt =
+        pczt::v3::Pczt::from_parts(pczt_result.pczt_parts, BlockHeight::from(target_height))
+            .map_err(|e| format!("pczt::v3::Pczt::from_parts: {e:?}"))?;
+    pczt.finalize_io()
+        .map_err(|e| format!("pczt v3 finalize_io: {e:?}"))?;
+
+    let action_count = pczt
+        .ironwood_bundle()
+        .map_err(|e| format!("ironwood_bundle: {e:?}"))?
+        .map_or(0, |b| b.actions().len() as u32);
+    let device_pczt = pczt.serialize();
+
+    crate::with_proving_key_for(orchard::circuit::OrchardCircuitVersion::PostNu6_3, |pk| {
+        pczt.prove(pk)
+    })
+    .map_err(|e| format!("pczt v3 prove: {e}"))?;
+    let retained_pczt = pczt.serialize();
+
+    Ok(V7PcztPair {
+        device_pczt,
+        retained_pczt,
+        action_count,
+        fee_zat: fee,
+        output_zat,
+        input_count: utxos.len(),
+        expiry_height: u32::from(resolved_expiry),
+    })
+}
+
+/// JS-facing unsigned v7 NU8 PQ transparent -> Ironwood shielding PCZT v3 builder (for Zigner).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn build_pq_shielding_pczt(
+    bonsai_pubkey_hex: &str,
+    utxos_json: &str,
+    recipient_address: &str,
+    target_height: u32,
+    expected_branch_id: u32,
+    mainnet: bool,
+    memo_hex: Option<String>,
+) -> Result<JsValue, JsError> {
+    let raw_pk = hex_decode(bonsai_pubkey_hex.trim())
+        .ok_or_else(|| JsError::new("invalid bonsai_pubkey_hex"))?;
+    let pk: [u8; bonsai::PUBLIC_KEY_BYTES] = raw_pk
+        .as_slice()
+        .try_into()
+        .map_err(|_| JsError::new("bonsai_pubkey_hex must be 40 bytes"))?;
+    let utxos: Vec<PqTransparentUtxo> = serde_json::from_str(utxos_json)
+        .map_err(|e| JsError::new(&format!("invalid utxos_json: {e}")))?;
+    let recipient =
+        parse_orchard_address(recipient_address, mainnet).map_err(|e| JsError::new(&e))?;
+    let memo_arr = crate::decode_memo_hex(memo_hex.as_deref())?;
+    let memo =
+        MemoBytes::from_bytes(&memo_arr).map_err(|e| JsError::new(&format!("memo: {e:?}")))?;
+
+    let pair = if mainnet {
+        build_pq_shielding_pczt_core(
+            Nu63Activated {
+                inner: MainNetwork,
+                nu6_3_from: BlockHeight::from(target_height),
+            },
+            &pk,
+            &utxos,
+            recipient,
+            target_height,
+            expected_branch_id,
+            memo,
+        )
+    } else {
+        build_pq_shielding_pczt_core(
+            Nu63Activated {
+                inner: TestNetwork,
+                nu6_3_from: BlockHeight::from(target_height),
+            },
+            &pk,
+            &utxos,
+            recipient,
+            target_height,
+            expected_branch_id,
+            memo,
+        )
+    }
+    .map_err(|e| JsError::new(&e))?;
+
+    #[derive(Serialize)]
+    struct Out {
+        unsigned_tx_hex: String,
+        retained_pczt_hex: String,
+        fee: u64,
+        net_amount: u64,
+        input_count: usize,
+        expiry_height: u32,
+    }
+    serde_wasm_bindgen::to_value(&Out {
+        unsigned_tx_hex: hex_encode(&pair.device_pczt),
+        retained_pczt_hex: hex_encode(&pair.retained_pczt),
+        fee: pair.fee_zat,
+        net_amount: pair.output_zat,
+        input_count: pair.input_count,
+        expiry_height: pair.expiry_height,
+    })
+    .map_err(|e| JsError::new(&format!("serialization failed: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,5 +1533,173 @@ mod tests {
             hex_encode(pq_parts.outputs()[0].commitment()),
             dest.commitment_hex
         );
+    }
+
+    #[test]
+    fn bonsai_address_from_pubkey_matches_seed_derivation() {
+        let seed = [0x11u8; 64];
+        for mainnet in [true, false] {
+            let from_seed = derive_bonsai_address_core(&seed, 0, mainnet).unwrap();
+            let from_pk =
+                bonsai_address_from_pubkey_core(&from_seed.public_key_hex, mainnet).unwrap();
+            assert_eq!(from_pk.address, from_seed.address);
+            assert_eq!(from_pk.commitment_hex, from_seed.commitment_hex);
+            assert_eq!(from_pk.public_key_hex, from_seed.public_key_hex);
+        }
+    }
+
+    #[test]
+    fn v7_pq_send_pczt_roundtrips_compact_and_full() {
+        use incrementalmerkletree::frontier::CommitmentTree;
+        use incrementalmerkletree::witness::IncrementalWitness;
+        use orchard::note::{Note, RandomSeed, Rho};
+        use orchard::tree::MerkleHashOrchard;
+        use orchard::value::NoteValue;
+
+        let seed = [0x22u8; 64];
+        let dest = derive_bonsai_address_core(&[0x33u8; 64], 0, false).unwrap();
+        let account = zip32::AccountId::try_from(0u32).unwrap();
+        // Testnet coin_type = 1
+        let sk = orchard::keys::SpendingKey::from_zip32_seed(&seed, 1, account).unwrap();
+        let fvk = orchard::keys::FullViewingKey::from(&sk);
+        let ask = orchard::keys::SpendAuthorizingKey::from(&sk);
+        let addr = fvk.address_at(0u64, orchard::keys::Scope::External);
+
+        let rho = Rho::from_bytes(&[7u8; 32]).unwrap();
+        let rseed = RandomSeed::from_bytes([8u8; 32], &rho).unwrap();
+        let note = Note::from_parts(
+            addr,
+            NoteValue::from_raw(1_000_000),
+            rho,
+            rseed,
+            orchard::note::NoteVersion::V3,
+        )
+        .unwrap();
+        let cmx = orchard::note::ExtractedNoteCommitment::from(note.commitment());
+        let mut tree: CommitmentTree<MerkleHashOrchard, 32> = CommitmentTree::empty();
+        tree.append(MerkleHashOrchard::from_cmx(&cmx)).unwrap();
+        let witness = IncrementalWitness::from_tree(tree).unwrap();
+        let path: orchard::tree::MerklePath = witness.path().unwrap().into();
+        let anchor: orchard::tree::Anchor = witness.root().into();
+
+        let pair = build_v7_pq_send_pczt_core(
+            TestNetwork,
+            &fvk,
+            vec![(note, path)],
+            &dest.address,
+            300_000,
+            20_000,
+            anchor,
+            4_750_000,
+            NU8_BRANCH_ID,
+            40,
+        )
+        .unwrap();
+        assert!(is_pczt_v3(&pair.device_pczt));
+        assert!(is_pczt_v3(&pair.retained_pczt));
+
+        // Simulate Zigner: parse unproven device copy, verify review_shielded, sign Ironwood.
+        let mut dev = parse_pczt_v3_any_network(&pair.device_pczt).unwrap();
+        dev.review_shielded().unwrap();
+        let signed_count = dev.sign_ironwood(&ask).unwrap();
+        assert!(signed_count >= 1);
+
+        // Path 1: Full PCZT v3 combine + extract
+        let raw_full =
+            combine_and_extract_v7_pczt_bytes(&pair.retained_pczt, &dev.serialize()).unwrap();
+        let tx_full = Transaction::read(&raw_full[..], BranchId::Nu8).unwrap();
+        assert_eq!(tx_full.version(), TxVersion::V7);
+        assert_eq!(
+            tx_full.pq_parts().unwrap().outputs()[0].value().into_u64(),
+            300_000
+        );
+
+        // Path 2: Compact signatures-only apply + extract
+        let iw = dev.ironwood_bundle().unwrap().unwrap();
+        let contribs: Vec<serde_json::Value> = iw
+            .actions()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, a)| {
+                a.spend().spend_auth_sig().as_ref().map(|sig| {
+                    let sig_bytes: [u8; 64] = sig.into();
+                    serde_json::json!({
+                        "pool": "ironwood",
+                        "action_index": idx,
+                        "signature_hex": hex_encode(&sig_bytes),
+                    })
+                })
+            })
+            .collect();
+        let merged = apply_v7_pczt_signatures(&pair.retained_pczt, &contribs).unwrap();
+        let raw_compact = extract_v7_pczt_bytes(&merged).unwrap();
+        let tx_compact = Transaction::read(&raw_compact[..], BranchId::Nu8).unwrap();
+        assert_eq!(tx_compact.version(), TxVersion::V7);
+        assert_eq!(tx_compact.txid(), tx_full.txid());
+    }
+
+    #[test]
+    fn v7_pq_shielding_pczt_roundtrips_cold_bonsai_sign() {
+        use zcash_transparent::pq::output::PqOutput;
+
+        let seed = [0x11u8; 64];
+        let info = derive_bonsai_address_core(&seed, 0, false).unwrap();
+        let pk: [u8; bonsai::PUBLIC_KEY_BYTES] = hex_decode(&info.public_key_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let sk = orchard::keys::SpendingKey::from_zip32_seed(
+            &seed,
+            1,
+            zip32::AccountId::try_from(0u32).unwrap(),
+        )
+        .unwrap();
+        let recipient = orchard::keys::FullViewingKey::from(&sk)
+            .address_at(0u64, orchard::keys::Scope::External);
+
+        let utxos = vec![PqTransparentUtxo {
+            txid: "aa".repeat(32),
+            vout: 0,
+            value: 500_000,
+            address: Some(info.address.clone()),
+        }];
+
+        let pair = build_pq_shielding_pczt_core(
+            TestNetwork,
+            &pk,
+            &utxos,
+            recipient,
+            4_750_000,
+            NU8_BRANCH_ID,
+            MemoBytes::empty(),
+        )
+        .unwrap();
+        assert_eq!(pair.fee_zat, 60_000);
+        assert_eq!(pair.output_zat, 440_000);
+
+        // Simulate Zigner: parse unproven device copy, verify review_shielded, sign with Bonsai key.
+        let mut dev = parse_pczt_v3_any_network(&pair.device_pczt).unwrap();
+        dev.review_shielded().unwrap();
+        let bonsai_sk = bonsai_signing_key(&seed, 0).unwrap();
+        dev.sign_bonsai(|req| -> Result<Option<Vec<u8>>, String> {
+            assert_eq!(req.public_key(), &pk);
+            let sig = bonsai_sk
+                .sign(req.digest(), req.signing_context())
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(Some(sig.to_vec()))
+        })
+        .unwrap();
+
+        let raw = combine_and_extract_v7_pczt_bytes(&pair.retained_pczt, &dev.serialize()).unwrap();
+        let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
+        assert_eq!(tx.version(), TxVersion::V7);
+        let pq_parts = tx.pq_parts().expect("v7 tx carries PQ input");
+        assert_eq!(pq_parts.inputs().len(), 1);
+        let body = single_key::body(ParameterSet::Bonsai, &pk).unwrap();
+        let pq_out = PqOutput::committing_to(ParameterSet::Bonsai, &body).unwrap();
+        let spend = pq_out
+            .authenticate_spend(&pq_parts.inputs()[0].script_sig().0 .0)
+            .unwrap();
+        assert_eq!(spend.sig_op_count(), 1);
     }
 }

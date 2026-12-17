@@ -7086,6 +7086,7 @@ dependencies = [
  "rand_core 0.10.1",
  "secp256k1",
  "serde",
+ "zakura-address",
  "zakura-note-encryption",
  "zakura-orchard",
  "zakura-pasta-curves",
