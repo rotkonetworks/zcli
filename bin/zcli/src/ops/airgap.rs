@@ -126,6 +126,81 @@ fn read_response_manual() -> Result<Vec<u8>, Error> {
     }
 }
 
+/// Optional file handoff for tx send --airgap. Every field defaults to the
+/// existing interactive behavior.
+#[derive(Clone, Debug, Default)]
+pub struct AirgapIo {
+    /// --no-broadcast: stop after finalizing the signed transaction.
+    pub no_broadcast: bool,
+    /// --request-out: also write the zigner sign request (hex) to this file.
+    pub request_out: Option<std::path::PathBuf>,
+    /// --response-file: read the signer response (hex) from this file, waiting
+    /// for it to appear, instead of the camera or stdin.
+    pub response_file: Option<std::path::PathBuf>,
+    /// --tx-out: write the finalized signed transaction (hex) to this file.
+    pub tx_out: Option<std::path::PathBuf>,
+}
+
+impl AirgapIo {
+    fn writes_request(&self, qr_data: &[u8]) -> Result<(), Error> {
+        if let Some(path) = &self.request_out {
+            std::fs::write(path, hex::encode(qr_data))
+                .map_err(|e| Error::Other(format!("write {}: {}", path.display(), e)))?;
+        }
+        Ok(())
+    }
+
+    fn reads_response_file(&self) -> Option<Result<Vec<u8>, Error>> {
+        let path = self.response_file.as_ref()?;
+        Some((|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if !text.trim().is_empty() {
+                        return hex::decode(text.trim()).map_err(|e| {
+                            Error::Other(format!("invalid hex in {}: {}", path.display(), e))
+                        });
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(Error::Other(format!(
+                        "timed out waiting for signer response file {}",
+                        path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        })())
+    }
+
+    /// Write --tx-out and, with --no-broadcast, report and stop.
+    /// Returns true when the caller must not broadcast.
+    fn finish(&self, tx_bytes: &[u8], sighash: &[u8; 32], json: bool) -> Result<bool, Error> {
+        if let Some(path) = &self.tx_out {
+            std::fs::write(path, hex::encode(tx_bytes))
+                .map_err(|e| Error::Other(format!("write {}: {}", path.display(), e)))?;
+        }
+        if !self.no_broadcast {
+            return Ok(false);
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "action": "signed",
+                    "broadcast": false,
+                    "sighash": hex::encode(sighash),
+                    "tx_hex": hex::encode(tx_bytes),
+                    "tx_out": self.tx_out.as_ref().map(|p| p.display().to_string()),
+                })
+            );
+        } else {
+            eprintln!("signed transaction finalized; not broadcast (--no-broadcast)");
+        }
+        Ok(true)
+    }
+}
+
 /// send airgap with seed (hot wallet has spending key)
 #[allow(clippy::too_many_arguments)]
 pub async fn send_airgap(
@@ -136,12 +211,13 @@ pub async fn send_airgap(
     endpoint: &str,
     mainnet: bool,
     json: bool,
+    io: &AirgapIo,
 ) -> Result<(), Error> {
     let coin_type = if mainnet { 133 } else { 1 };
     let sk = SpendingKey::from_zip32_seed(seed.as_bytes(), coin_type, zip32::AccountId::ZERO)
         .map_err(|_| Error::Transaction("failed to derive spending key".into()))?;
     let fvk = FullViewingKey::from(&sk);
-    send_airgap_with_fvk(&fvk, amount_str, recipient, memo, endpoint, mainnet, json).await
+    send_airgap_with_fvk(&fvk, amount_str, recipient, memo, endpoint, mainnet, json, io).await
 }
 
 /// send airgap with FVK only (watch-only wallet, signing delegated to zigner)
@@ -154,9 +230,10 @@ pub async fn send_airgap_with_fvk(
     endpoint: &str,
     mainnet: bool,
     json: bool,
+    io: &AirgapIo,
 ) -> Result<(), Error> {
     if recipient.starts_with("t1") || recipient.starts_with("tm") {
-        return send_airgap_to_transparent_fvk(fvk, amount_str, recipient, endpoint, mainnet, json)
+        return send_airgap_to_transparent_fvk(fvk, amount_str, recipient, endpoint, mainnet, json, io)
             .await;
     }
     if !(recipient.starts_with("u1") || recipient.starts_with("utest1")) {
@@ -166,7 +243,7 @@ pub async fn send_airgap_with_fvk(
         )));
     }
 
-    send_airgap_shielded_fvk(fvk, amount_str, recipient, memo, endpoint, mainnet, json).await
+    send_airgap_shielded_fvk(fvk, amount_str, recipient, memo, endpoint, mainnet, json, io).await
 }
 
 /// z→z airgap send (FVK-based)
@@ -178,6 +255,7 @@ async fn send_airgap_shielded_fvk(
     endpoint: &str,
     mainnet: bool,
     json: bool,
+    io: &AirgapIo,
 ) -> Result<(), Error> {
     let amount_zat = crate::ops::send::parse_amount(amount_str)?;
     let recipient_addr = tx::parse_orchard_address(recipient, mainnet)?;
@@ -290,7 +368,10 @@ async fn send_airgap_shielded_fvk(
         eprintln!("{} action(s) require signing", pczt_state.alphas.len());
     }
 
-    let response_bytes = if json {
+    io.writes_request(&qr_data)?;
+    let response_bytes = if let Some(from_file) = io.reads_response_file() {
+        from_file?
+    } else if json {
         use std::io::{self, Read};
         let mut buf = String::new();
         io::stdin()
@@ -319,10 +400,15 @@ async fn send_airgap_shielded_fvk(
         eprintln!("applying signatures and finalizing...");
     }
 
+    let sighash = pczt_state.sighash;
     let tx_bytes =
         tokio::task::spawn_blocking(move || pczt::complete_pczt_tx(pczt_state, &orchard_sigs))
             .await
             .map_err(|e| Error::Other(format!("spawn_blocking: {}", e)))??;
+
+    if io.finish(&tx_bytes, &sighash, json)? {
+        return Ok(());
+    }
 
     let result = client.send_transaction(tx_bytes).await?;
 
@@ -376,6 +462,7 @@ async fn send_airgap_to_transparent_fvk(
     endpoint: &str,
     mainnet: bool,
     json: bool,
+    io: &AirgapIo,
 ) -> Result<(), Error> {
     let amount_zat = crate::ops::send::parse_amount(amount_str)?;
 
@@ -484,7 +571,10 @@ async fn send_airgap_to_transparent_fvk(
         eprintln!("{} action(s) require signing", pczt_state.alphas.len());
     }
 
-    let response_bytes = if json {
+    io.writes_request(&qr_data)?;
+    let response_bytes = if let Some(from_file) = io.reads_response_file() {
+        from_file?
+    } else if json {
         use std::io::{self, Read};
         let mut buf = String::new();
         io::stdin()
@@ -513,10 +603,15 @@ async fn send_airgap_to_transparent_fvk(
         eprintln!("applying signatures and finalizing...");
     }
 
+    let sighash = pczt_state.sighash;
     let tx_bytes =
         tokio::task::spawn_blocking(move || pczt::complete_pczt_tx(pczt_state, &orchard_sigs))
             .await
             .map_err(|e| Error::Other(format!("spawn_blocking: {}", e)))??;
+
+    if io.finish(&tx_bytes, &sighash, json)? {
+        return Ok(());
+    }
 
     let result = client.send_transaction(tx_bytes).await?;
 
@@ -560,4 +655,53 @@ async fn send_airgap_to_transparent_fvk(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod io_tests {
+    use super::*;
+
+    #[test]
+    fn default_io_keeps_interactive_behavior() {
+        let io = AirgapIo::default();
+        io.writes_request(&[0x53]).unwrap();
+        assert!(io.reads_response_file().is_none());
+        assert!(!io.finish(&[1, 2, 3], &[0u8; 32], true).unwrap());
+    }
+
+    #[test]
+    fn response_file_request_out_tx_out_and_no_broadcast() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = dir.path().join("request.hex");
+        let response = dir.path().join("response.hex");
+        let tx_out = dir.path().join("tx.hex");
+        let io = AirgapIo {
+            no_broadcast: true,
+            request_out: Some(request.clone()),
+            response_file: Some(response.clone()),
+            tx_out: Some(tx_out.clone()),
+        };
+        io.writes_request(&[0x53, 0x04, 0x02]).unwrap();
+        assert_eq!(std::fs::read_to_string(&request).unwrap(), "530402");
+
+        // response arrives later from the signer side
+        let writer = response.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::write(&writer, "deadbeef\n").unwrap();
+        });
+        assert_eq!(io.reads_response_file().unwrap().unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+
+        assert!(io.finish(&[0xaa, 0xbb], &[7u8; 32], true).unwrap());
+        assert_eq!(std::fs::read_to_string(&tx_out).unwrap(), "aabb");
+    }
+
+    #[test]
+    fn tx_out_without_no_broadcast_still_broadcasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let tx_out = dir.path().join("tx.hex");
+        let io = AirgapIo { tx_out: Some(tx_out.clone()), ..Default::default() };
+        assert!(!io.finish(&[0x01], &[0u8; 32], false).unwrap());
+        assert_eq!(std::fs::read_to_string(&tx_out).unwrap(), "01");
+    }
 }

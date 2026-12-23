@@ -76,9 +76,19 @@ async fn run(cli: &Cli) -> Result<(), Error> {
                 recipient,
                 memo,
                 airgap,
+                no_broadcast,
+                request_out,
+                response_file,
+                tx_out,
                 dry_run,
                 fee,
             } => {
+                let airgap_io = ops::airgap::AirgapIo {
+                    no_broadcast: *no_broadcast,
+                    request_out: request_out.clone(),
+                    response_file: response_file.clone(),
+                    tx_out: tx_out.clone(),
+                };
                 if cli.watch {
                     let fvk = load_fvk(cli, mainnet)?;
                     ops::airgap::send_airgap_with_fvk(
@@ -89,6 +99,7 @@ async fn run(cli: &Cli) -> Result<(), Error> {
                         &cli.endpoint,
                         mainnet,
                         cli.json,
+                        &airgap_io,
                     )
                     .await
                 } else if *airgap {
@@ -101,6 +112,7 @@ async fn run(cli: &Cli) -> Result<(), Error> {
                         &cli.endpoint,
                         mainnet,
                         cli.json,
+                        &airgap_io,
                     )
                     .await
                 } else {
