@@ -630,10 +630,9 @@ fn compute_pczt_orchard_digest(bundle: &orchard::pczt::Bundle) -> Result<[u8; 32
     orchard_data.extend_from_slice(&compact_digest);
     orchard_data.extend_from_slice(&memos_digest);
     orchard_data.extend_from_slice(&noncompact_digest);
-    // TODO(ironwood correctness): NU6.3 fork made Flags::to_byte take a
-    // BundleFormat and return Option (bit 2 = enableCrossAddress under Nu6_3).
-    // Pinned to PreNu6_3 to preserve the current NU6.1/V5 wire digest; a real
-    // Ironwood/NU6.3 sighash must select Nu6_3 for post-activation bundles.
+    // Legacy pre-NU6.3 V5 orchard digest (fail-closed at NU6.3+ via
+    // `guard_pre_nu6_2_orchard_builder_allowed`). Post-NU6.3 ironwood airgap
+    // spends use `build_ironwood_airgap_pczt_and_request` instead.
     orchard_data.push(
         bundle
             .flags()
@@ -689,9 +688,8 @@ pub fn build_pczt_and_qr(
     // NU6.3 fork: BundleType::Transactional replaced the `flags` field with
     // explicit spends_enabled/outputs_enabled; Builder::new gained a leading
     // BundleProtocol. orchard::bundle::Flags::ENABLED == spends+outputs enabled.
-    // TODO(ironwood correctness): OrchardPreNu6_2 keeps the historical (V5,
-    // branch 0x4DEC4DF0) circuit + flag-byte format used by this PCZT path;
-    // post-activation this must become OrchardPostNu6_3 / IronwoodPostNu6_3.
+    // Historical pre-NU6.2 V5 orchard bundle format (gated off at NU6.3+).
+    // Post-NU6.3 ironwood airgap spends use `build_ironwood_airgap_pczt_and_request`.
     let bundle_type = BundleType::Transactional {
         bundle_required: true,
         pad_to_minimum: None,
@@ -801,9 +799,9 @@ pub fn build_pczt_and_qr(
         .map_err(|e| Error::Transaction(format!("finalize_io: {}", e)))?;
 
     // NU6.3 fork: ProvingKey::build takes an OrchardCircuitVersion.
-    // TODO(ironwood correctness): InsecurePreNu6_2 matches the historical V5
-    // verifying key this PCZT path targets (branch 0x4DEC4DF0); post-NU6.3
-    // proving must use PostNu6_3.
+    // Historical pre-NU6.2 V5 proving key (gated off at NU6.3+). Post-NU6.3
+    // ironwood proving uses `OrchardCircuitVersion::PostNu6_3` inside
+    // `build_ironwood_airgap_pczt_and_request`.
     // Common 3.0 refuses the pre-NU6.3 circuits, so this V5 path errors here.
     let pk = orchard::circuit::ProvingKey::build(
         orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2,
@@ -909,6 +907,370 @@ pub fn complete_pczt_tx(mut state: PcztState, orchard_sigs: &[[u8; 64]]) -> Resu
     tx::serialize_orchard_bundle(&authorized, &mut tx_bytes)?;
 
     Ok(tx_bytes)
+}
+
+// -- Zigner PCZT envelope (0x03 full / 0x05 compact -> 0x07 compact / 0x03 full) --
+//
+// Matches zigner's `pczt_signing::envelope` wire format byte-for-byte:
+//   0x03 request:  [0x53, 0x04, 0x03] || signer_redacted_pczt
+//   0x05 request:  [0x53, 0x04, 0x05] || compact_redacted_pczt
+//   0x03 response: [0x53, 0x04, 0x03] || sha256(signed_pczt):32 || len:u32 LE || signed_pczt
+//   0x07 response: [0x53, 0x04, 0x07] || ver_len:u8 || version || sig_count:u16 LE ||
+//                  sig_count * (pool:u8 || action_index:u32 LE || signature:64)
+
+pub const ZIGNER_PRELUDE: u8 = 0x53;
+pub const ZIGNER_CRYPTO_ZCASH: u8 = 0x04;
+pub const ZIGNER_TX_PCZT_SINGLE: u8 = 0x03;
+pub const ZIGNER_TX_PCZT_SINGLE_COMPACT: u8 = 0x05;
+pub const ZIGNER_TX_PCZT_SINGLE_COMPACT_RESPONSE: u8 = 0x07;
+pub const ZIGNER_COMPACT_RESPONSE_VERSION: &str = "1";
+pub const ZIGNER_POOL_ORCHARD: u8 = 0;
+pub const ZIGNER_POOL_IRONWOOD: u8 = 1;
+
+/// One RedPallas spend-auth signature contribution from a Zigner compact (`0x07`) response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureContribution {
+    /// `ZIGNER_POOL_ORCHARD` (0) or `ZIGNER_POOL_IRONWOOD` (1).
+    pub pool: u8,
+    pub action_index: u32,
+    pub signature: [u8; 64],
+}
+
+/// Parsed Zigner PCZT signing response (compact `0x07` or full signed PCZT `0x03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZignerPcztResponse {
+    /// `tx_type 0x07`: compact signatures-only response.
+    Compact {
+        version: String,
+        signatures: Vec<SignatureContribution>,
+    },
+    /// `tx_type 0x03`: full signed PCZT response (SHA-256 integrity verified).
+    Full { signed_pczt: Vec<u8> },
+}
+
+/// Wrap a redacted PCZT in a Zigner single-message QR envelope.
+///
+/// `compact == true` emits `[0x53, 0x04, 0x05]` (expecting a `0x07` compact
+/// signatures-only response); `compact == false` emits `[0x53, 0x04, 0x03]`
+/// (expecting a `0x03` full signed PCZT response).
+pub fn encode_pczt_sign_request(pczt_bytes: &[u8], compact: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + pczt_bytes.len());
+    out.push(ZIGNER_PRELUDE);
+    out.push(ZIGNER_CRYPTO_ZCASH);
+    out.push(if compact {
+        ZIGNER_TX_PCZT_SINGLE_COMPACT
+    } else {
+        ZIGNER_TX_PCZT_SINGLE
+    });
+    out.extend_from_slice(pczt_bytes);
+    out
+}
+
+/// Parse a Zigner PCZT signing response (`0x07` compact or `0x03` full).
+pub fn parse_pczt_sign_response(data: &[u8]) -> Result<ZignerPcztResponse, Error> {
+    use sha2::{Digest, Sha256};
+
+    let [prelude, crypto, tx_type, rest @ ..] = data else {
+        return Err(Error::Transaction("zigner response shorter than prelude".into()));
+    };
+    if *prelude != ZIGNER_PRELUDE {
+        return Err(Error::Transaction(format!(
+            "not a zigner payload (prelude 0x{prelude:02x})"
+        )));
+    }
+    if *crypto != ZIGNER_CRYPTO_ZCASH {
+        return Err(Error::Transaction(format!(
+            "not a zcash zigner payload (crypto 0x{crypto:02x})"
+        )));
+    }
+
+    match *tx_type {
+        ZIGNER_TX_PCZT_SINGLE_COMPACT_RESPONSE => {
+            let (&ver_len, rest) = rest
+                .split_first()
+                .ok_or_else(|| Error::Transaction("compact response truncated at version len".into()))?;
+            let ver_len = ver_len as usize;
+            if rest.len() < ver_len {
+                return Err(Error::Transaction("compact response truncated at version".into()));
+            }
+            let (ver_bytes, rest) = rest.split_at(ver_len);
+            let version = std::str::from_utf8(ver_bytes)
+                .map_err(|_| Error::Transaction("compact response version is not valid UTF-8".into()))?
+                .to_string();
+            if version != ZIGNER_COMPACT_RESPONSE_VERSION {
+                return Err(Error::Transaction(format!(
+                    "unsupported compact response version '{version}' (expected '{ZIGNER_COMPACT_RESPONSE_VERSION}')"
+                )));
+            }
+            if rest.len() < 2 {
+                return Err(Error::Transaction("compact response truncated at sig_count".into()));
+            }
+            let sig_count = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+            let mut body = &rest[2..];
+            let needed = sig_count
+                .checked_mul(69)
+                .ok_or_else(|| Error::Transaction("compact response sig_count overflow".into()))?;
+            if body.len() != needed {
+                return Err(Error::Transaction(format!(
+                    "compact response length mismatch: expected {needed} bytes for {sig_count} signature(s), got {}",
+                    body.len()
+                )));
+            }
+            let mut signatures = Vec::with_capacity(sig_count);
+            for _ in 0..sig_count {
+                let pool = body[0];
+                if !matches!(pool, ZIGNER_POOL_ORCHARD | ZIGNER_POOL_IRONWOOD) {
+                    return Err(Error::Transaction(format!(
+                        "compact response has unknown value pool tag 0x{pool:02x}"
+                    )));
+                }
+                let action_index = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+                let mut signature = [0u8; 64];
+                signature.copy_from_slice(&body[5..69]);
+                signatures.push(SignatureContribution {
+                    pool,
+                    action_index,
+                    signature,
+                });
+                body = &body[69..];
+            }
+            Ok(ZignerPcztResponse::Compact {
+                version,
+                signatures,
+            })
+        }
+        ZIGNER_TX_PCZT_SINGLE => {
+            if rest.len() < 36 {
+                return Err(Error::Transaction(
+                    "full PCZT response truncated before digest and length".into(),
+                ));
+            }
+            let expected_digest = &rest[..32];
+            let pczt_len = u32::from_le_bytes([rest[32], rest[33], rest[34], rest[35]]) as usize;
+            let body = &rest[36..];
+            if body.len() != pczt_len {
+                return Err(Error::Transaction(format!(
+                    "full PCZT response length mismatch: header declares {pczt_len} bytes, got {}",
+                    body.len()
+                )));
+            }
+            let actual_digest = Sha256::digest(body);
+            if actual_digest.as_slice() != expected_digest {
+                return Err(Error::Transaction(
+                    "full PCZT response SHA-256 integrity digest mismatch".into(),
+                ));
+            }
+            Ok(ZignerPcztResponse::Full {
+                signed_pczt: body.to_vec(),
+            })
+        }
+        other => Err(Error::Transaction(format!(
+            "unsupported zigner PCZT response tx_type 0x{other:02x} (expected 0x07 compact or 0x03 full)"
+        ))),
+    }
+}
+
+/// State retained by the watch-only/hot machine between building a Zigner
+/// ironwood PCZT sign request and finalizing the signed V6 transaction.
+#[cfg(feature = "cli")]
+pub struct IronwoodAirgapState {
+    /// Unredacted proven PCZT (retains FVK so `apply_ironwood_signature` can
+    /// verify nullifiers and `TransactionExtractor` can verify proofs). Never
+    /// leaves the local machine.
+    pub retained_pczt_bytes: Vec<u8>,
+    /// Shielded sighash computed from the signer-redacted PCZT.
+    pub sighash: [u8; 32],
+    /// Number of real ironwood spends requiring external signatures.
+    pub spend_count: usize,
+}
+
+/// Build and prove a V6 ironwood spend PCZT with FVK only, redact it with
+/// lossless compaction for Zigner (`0x05`), and return `(request_bytes, state)`.
+#[cfg(feature = "cli")]
+#[allow(clippy::too_many_arguments)]
+pub fn build_ironwood_airgap_pczt_and_request(
+    fvk_bytes: &[u8; 96],
+    prepared: Vec<(orchard::Note, orchard::tree::MerklePath)>,
+    recipient: &str,
+    amount: u64,
+    fee: u64,
+    ironwood_anchor: Anchor,
+    target_height: u32,
+    branch_id: u32,
+    memo: zcash_protocol::memo::MemoBytes,
+    mainnet: bool,
+) -> Result<(Vec<u8>, IronwoodAirgapState), Error> {
+    if mainnet {
+        build_ironwood_airgap_pczt_and_request_with_params(
+            zcash_protocol::consensus::MainNetwork,
+            fvk_bytes,
+            prepared,
+            recipient,
+            amount,
+            fee,
+            ironwood_anchor,
+            target_height,
+            branch_id,
+            memo,
+            true,
+        )
+    } else {
+        build_ironwood_airgap_pczt_and_request_with_params(
+            zcash_protocol::consensus::TestNetwork,
+            fvk_bytes,
+            prepared,
+            recipient,
+            amount,
+            fee,
+            ironwood_anchor,
+            target_height,
+            branch_id,
+            memo,
+            false,
+        )
+    }
+}
+
+/// Generic-over-`Parameters` core of [`build_ironwood_airgap_pczt_and_request`]
+/// so tests can drive NU6.3, NU7, and NU8 activation schedules natively.
+#[cfg(feature = "cli")]
+#[allow(clippy::too_many_arguments)]
+pub fn build_ironwood_airgap_pczt_and_request_with_params<P>(
+    params: P,
+    fvk_bytes: &[u8; 96],
+    prepared: Vec<(orchard::Note, orchard::tree::MerklePath)>,
+    recipient: &str,
+    amount: u64,
+    fee: u64,
+    ironwood_anchor: Anchor,
+    target_height: u32,
+    branch_id: u32,
+    memo: zcash_protocol::memo::MemoBytes,
+    mainnet: bool,
+) -> Result<(Vec<u8>, IronwoodAirgapState), Error>
+where
+    P: zcash_protocol::consensus::Parameters,
+{
+    let fvk: FullViewingKey = FullViewingKey::from_bytes(fvk_bytes)
+        .ok_or_else(|| Error::Transaction("invalid FVK bytes".into()))?;
+    let parsed_recipient =
+        zafu_wasm::parse_ironwood_recipient(recipient, mainnet).map_err(Error::Address)?;
+    let spend_count = prepared.len();
+    let expiry_delta = zafu_wasm::node_params::default_expiry_delta(branch_id);
+
+    let built = zafu_wasm::build_ironwood_send_pczt_proven(
+        params,
+        &fvk,
+        prepared,
+        parsed_recipient,
+        amount,
+        fee,
+        ironwood_anchor,
+        target_height,
+        branch_id,
+        memo,
+        expiry_delta,
+    )
+    .map_err(Error::Transaction)?;
+
+    let retained_pczt_bytes = built
+        .pczt
+        .clone()
+        .serialize()
+        .map_err(|e| Error::Transaction(format!("serialize retained PCZT: {e:?}")))?;
+
+    // Compute sighash from the signer-redacted PCZT (before compact field
+    // clearing), matching `zafu_wasm::build_ironwood_send_pczt`.
+    let signer_redacted = zafu_wasm::redact_pczt_for_signer(built.pczt.clone());
+    let sighash = pczt::roles::signer::Signer::new(signer_redacted)
+        .map_err(|e| Error::Transaction(format!("signer init for sighash: {e:?}")))?
+        .shielded_sighash();
+
+    let compact_pczt = zafu_wasm::redact_pczt_compact_pczt(built.pczt);
+    let compact_bytes = compact_pczt
+        .serialize()
+        .map_err(|e| Error::Transaction(format!("serialize compact PCZT: {e:?}")))?;
+    let request_bytes = encode_pczt_sign_request(&compact_bytes, true);
+
+    Ok((
+        request_bytes,
+        IronwoodAirgapState {
+            retained_pczt_bytes,
+            sighash,
+            spend_count,
+        },
+    ))
+}
+
+/// Apply a parsed Zigner response (`0x07` compact or `0x03` full) to the
+/// retained proven ironwood PCZT and extract the verified V6 transaction bytes.
+#[cfg(feature = "cli")]
+pub fn complete_ironwood_airgap_tx(
+    state: IronwoodAirgapState,
+    response: &ZignerPcztResponse,
+) -> Result<Vec<u8>, Error> {
+    let (sigs, indices): (Vec<[u8; 64]>, Vec<u32>) = match response {
+        ZignerPcztResponse::Compact { signatures, .. } => {
+            if signatures.is_empty() {
+                return Err(Error::Transaction(
+                    "zigner compact response contains zero signatures".into(),
+                ));
+            }
+            let mut sigs = Vec::with_capacity(signatures.len());
+            let mut indices = Vec::with_capacity(signatures.len());
+            for c in signatures {
+                if c.pool != ZIGNER_POOL_IRONWOOD {
+                    return Err(Error::Transaction(format!(
+                        "unexpected value pool {} in ironwood airgap response (expected {} = ironwood)",
+                        c.pool, ZIGNER_POOL_IRONWOOD
+                    )));
+                }
+                sigs.push(c.signature);
+                indices.push(c.action_index);
+            }
+            (sigs, indices)
+        }
+        ZignerPcztResponse::Full { signed_pczt } => {
+            let retained = pczt::Pczt::parse(&state.retained_pczt_bytes)
+                .map_err(|e| Error::Transaction(format!("parse retained PCZT: {e:?}")))?;
+            let signed = pczt::Pczt::parse(signed_pczt)
+                .map_err(|e| Error::Transaction(format!("parse signed PCZT: {e:?}")))?;
+            let ret_actions = retained.ironwood().actions();
+            let sig_actions = signed.ironwood().actions();
+            if ret_actions.len() != sig_actions.len() {
+                return Err(Error::Transaction(format!(
+                    "signed PCZT ironwood action count mismatch: expected {}, got {}",
+                    ret_actions.len(),
+                    sig_actions.len()
+                )));
+            }
+            let mut sigs = Vec::new();
+            let mut indices = Vec::new();
+            for (i, (ret_a, sig_a)) in ret_actions.iter().zip(sig_actions.iter()).enumerate() {
+                if ret_a.spend().spend_auth_sig().is_none() {
+                    let sig = sig_a.spend().spend_auth_sig().ok_or_else(|| {
+                        Error::Transaction(format!(
+                            "signed PCZT missing spend_auth_sig for ironwood action {i}"
+                        ))
+                    })?;
+                    sigs.push(sig);
+                    indices.push(i as u32);
+                }
+            }
+            (sigs, indices)
+        }
+    };
+
+    if sigs.len() != state.spend_count {
+        return Err(Error::Transaction(format!(
+            "expected {} ironwood signature(s), got {}",
+            state.spend_count,
+            sigs.len()
+        )));
+    }
+
+    zafu_wasm::complete_ironwood_pczt_core(&state.retained_pczt_bytes, &sigs, &indices)
+        .map_err(Error::Transaction)
 }
 
 #[cfg(test)]
@@ -1272,4 +1634,507 @@ mod tests {
         assert_eq!(got, fvk);
         assert!(mainnet);
     }
+
+    // -- Zigner PCZT envelope codec tests --
+
+    fn encode_compact_resp(version: &str, contribs: &[(u8, u32, [u8; 64])]) -> Vec<u8> {
+        let mut out = vec![
+            ZIGNER_PRELUDE,
+            ZIGNER_CRYPTO_ZCASH,
+            ZIGNER_TX_PCZT_SINGLE_COMPACT_RESPONSE,
+            version.len() as u8,
+        ];
+        out.extend_from_slice(version.as_bytes());
+        out.extend_from_slice(&(contribs.len() as u16).to_le_bytes());
+        for (pool, idx, sig) in contribs {
+            out.push(*pool);
+            out.extend_from_slice(&idx.to_le_bytes());
+            out.extend_from_slice(sig);
+        }
+        out
+    }
+
+    fn encode_full_resp(signed_pczt: &[u8]) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(signed_pczt);
+        let mut out = vec![ZIGNER_PRELUDE, ZIGNER_CRYPTO_ZCASH, ZIGNER_TX_PCZT_SINGLE];
+        out.extend_from_slice(&digest);
+        out.extend_from_slice(&(signed_pczt.len() as u32).to_le_bytes());
+        out.extend_from_slice(signed_pczt);
+        out
+    }
+
+    #[test]
+    fn pczt_request_envelope_framing() {
+        let body = b"PCZT_PAYLOAD";
+        let compact = encode_pczt_sign_request(body, true);
+        assert_eq!(&compact[..3], &[0x53, 0x04, 0x05]);
+        assert_eq!(&compact[3..], body);
+
+        let full = encode_pczt_sign_request(body, false);
+        assert_eq!(&full[..3], &[0x53, 0x04, 0x03]);
+        assert_eq!(&full[3..], body);
+    }
+
+    #[test]
+    fn parse_pczt_response_compact_and_full_roundtrip() {
+        let sig0 = [0x11u8; 64];
+        let sig1 = [0x22u8; 64];
+        let compact_raw = encode_compact_resp("1", &[(1, 0, sig0), (1, 2, sig1)]);
+        let parsed = parse_pczt_sign_response(&compact_raw).unwrap();
+        assert_eq!(
+            parsed,
+            ZignerPcztResponse::Compact {
+                version: "1".into(),
+                signatures: vec![
+                    SignatureContribution {
+                        pool: ZIGNER_POOL_IRONWOOD,
+                        action_index: 0,
+                        signature: sig0,
+                    },
+                    SignatureContribution {
+                        pool: ZIGNER_POOL_IRONWOOD,
+                        action_index: 2,
+                        signature: sig1,
+                    },
+                ],
+            }
+        );
+
+        let fake_pczt = b"signed-pczt-bytes";
+        let full_raw = encode_full_resp(fake_pczt);
+        let parsed_full = parse_pczt_sign_response(&full_raw).unwrap();
+        assert_eq!(
+            parsed_full,
+            ZignerPcztResponse::Full {
+                signed_pczt: fake_pczt.to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_pczt_response_rejects_malformed_inputs() {
+        // too short
+        assert!(parse_pczt_sign_response(&[0x53, 0x04]).is_err());
+        // wrong prelude / crypto / legacy tx_type 0x02
+        assert!(parse_pczt_sign_response(&[0x52, 0x04, 0x07, 1, b'1', 0, 0]).is_err());
+        assert!(parse_pczt_sign_response(&[0x53, 0x05, 0x07, 1, b'1', 0, 0]).is_err());
+        assert!(parse_pczt_sign_response(&[0x53, 0x04, 0x02, 0, 0]).is_err());
+
+        // unsupported compact wire version
+        let bad_ver = encode_compact_resp("2", &[(1, 0, [0xaa; 64])]);
+        assert!(parse_pczt_sign_response(&bad_ver).is_err());
+
+        // unknown value pool tag
+        let bad_pool = encode_compact_resp("1", &[(2, 0, [0xaa; 64])]);
+        assert!(parse_pczt_sign_response(&bad_pool).is_err());
+
+        // trailing byte on compact response
+        let mut trailing = encode_compact_resp("1", &[(1, 0, [0xaa; 64])]);
+        trailing.push(0x00);
+        assert!(parse_pczt_sign_response(&trailing).is_err());
+
+        // corrupted SHA-256 digest on full response
+        let mut bad_digest = encode_full_resp(b"abc");
+        bad_digest[3] ^= 0xff;
+        assert!(parse_pczt_sign_response(&bad_digest).is_err());
+
+        // u32::MAX length must not overflow or panic
+        let mut huge = vec![0x53, 0x04, 0x03];
+        huge.extend_from_slice(&[0xab; 32]);
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge.extend_from_slice(&[0xcd; 8]);
+        assert!(parse_pczt_sign_response(&huge).is_err());
+    }
+
+    // -- End-to-end cryptographic ironwood airgap tests --
+
+    #[cfg(feature = "cli")]
+    mod ironwood_airgap_tests {
+        use super::*;
+        use zcash_protocol::consensus::{
+            BlockHeight, MainNetwork, NetworkType, NetworkUpgrade, Parameters,
+        };
+        use zcash_protocol::memo::MemoBytes;
+
+        const NU6_3_BRANCH_ID: u32 = 0x37a5_165b;
+        const NU7_BRANCH_ID: u32 = 0x7719_0ad9;
+        const NU8_BRANCH_ID: u32 = 0x42e1_3092;
+
+        #[derive(Clone, Copy, Debug)]
+        struct Nu63MainNet;
+        impl Parameters for Nu63MainNet {
+            fn network_type(&self) -> NetworkType {
+                NetworkType::Main
+            }
+            fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
+                match nu {
+                    NetworkUpgrade::Nu6_3 => Some(BlockHeight::from_u32(3_428_143)),
+                    NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => None,
+                    other => MainNetwork.activation_height(other),
+                }
+            }
+        }
+
+        fn test_keys(seed_byte: u8) -> (orchard::keys::FullViewingKey, orchard::keys::SpendAuthorizingKey) {
+            let sk = orchard::keys::SpendingKey::from_zip32_seed(
+                &[seed_byte; 64],
+                133,
+                zip32::AccountId::ZERO,
+            )
+            .unwrap();
+            (
+                orchard::keys::FullViewingKey::from(&sk),
+                orchard::keys::SpendAuthorizingKey::from(&sk),
+            )
+        }
+
+        fn test_uaddr(fvk: &orchard::keys::FullViewingKey, mainnet: bool) -> String {
+            crate::address::orchard_address_from_fvk(fvk, mainnet).unwrap()
+        }
+
+        fn make_v3_note(fvk: &orchard::keys::FullViewingKey, value: u64, rho_seed: u8) -> orchard::Note {
+            let rho = orchard::note::Rho::from_bytes(&[rho_seed; 32]).unwrap();
+            let rseed = (0u8..=255)
+                .find_map(|b| Option::from(orchard::note::RandomSeed::from_bytes([b; 32], &rho)))
+                .expect("valid test rseed");
+            Option::from(orchard::Note::from_parts(
+                fvk.address_at(0u64, orchard::keys::Scope::External),
+                orchard::value::NoteValue::from_raw(value),
+                rho,
+                rseed,
+                orchard::note::NoteVersion::V3,
+            ))
+            .expect("valid v3 note")
+        }
+
+        fn single_note_witness(
+            fvk: &orchard::keys::FullViewingKey,
+            value: u64,
+        ) -> (Vec<(orchard::Note, orchard::tree::MerklePath)>, Anchor) {
+            let note = make_v3_note(fvk, value, 7);
+            let zero =
+                Option::from(orchard::tree::MerkleHashOrchard::from_bytes(&[0u8; 32])).unwrap();
+            let path = orchard::tree::MerklePath::from_parts(0, [zero; 32]);
+            let cmx: orchard::note::ExtractedNoteCommitment = note.commitment().into();
+            let anchor = path.root(cmx);
+            (vec![(note, path)], anchor)
+        }
+
+        fn two_note_witness(
+            fvk: &orchard::keys::FullViewingKey,
+            v0: u64,
+            v1: u64,
+        ) -> (Vec<(orchard::Note, orchard::tree::MerklePath)>, Anchor) {
+            use incrementalmerkletree::Hashable;
+            let n0 = make_v3_note(fvk, v0, 1);
+            let n1 = make_v3_note(fvk, v1, 2);
+            let c0: orchard::note::ExtractedNoteCommitment = n0.commitment().into();
+            let c1: orchard::note::ExtractedNoteCommitment = n1.commitment().into();
+            let h0 = orchard::tree::MerkleHashOrchard::from_cmx(&c0);
+            let h1 = orchard::tree::MerkleHashOrchard::from_cmx(&c1);
+            let mut auth0 = [orchard::tree::MerkleHashOrchard::empty_root(0u8.into()); 32];
+            let mut auth1 = [orchard::tree::MerkleHashOrchard::empty_root(0u8.into()); 32];
+            for lvl in 1..32u8 {
+                let empty = orchard::tree::MerkleHashOrchard::empty_root(lvl.into());
+                auth0[lvl as usize] = empty;
+                auth1[lvl as usize] = empty;
+            }
+            auth0[0] = h1;
+            auth1[0] = h0;
+            let p0 = orchard::tree::MerklePath::from_parts(0, auth0);
+            let p1 = orchard::tree::MerklePath::from_parts(1, auth1);
+            let anchor = p0.root(c0);
+            assert_eq!(anchor.to_bytes(), p1.root(c1).to_bytes());
+            (vec![(n0, p0), (n1, p1)], anchor)
+        }
+
+        /// Simulates Zigner 0.20 device-side signing of a `[0x53, 0x04, 0x05]` compact
+        /// ironwood PCZT request: parses the compact PCZT, runs `resolve_fields()`,
+        /// recomputes the shielded sighash from the resolved PCZT, signs every
+        /// unsigned ironwood spend with `ask`, and returns BOTH:
+        ///   - `0x07` compact signatures-only response bytes
+        ///   - `0x03` full signed PCZT response bytes
+        fn simulate_zigner_sign_compact(
+            request: &[u8],
+            ask: &orchard::keys::SpendAuthorizingKey,
+            expected_sighash: &[u8; 32],
+        ) -> (Vec<u8>, Vec<u8>) {
+            assert_eq!(&request[..3], &[0x53, 0x04, 0x05]);
+            let mut pczt = ::pczt::Pczt::parse(&request[3..]).expect("compact pczt parses");
+            pczt.resolve_fields().expect("compact resolve_fields succeeds");
+
+            let signer = ::pczt::roles::signer::Signer::new(pczt.clone()).expect("signer init");
+            let device_sighash = signer.shielded_sighash();
+            assert_eq!(
+                &device_sighash, expected_sighash,
+                "device recomputed sighash must match wallet sighash"
+            );
+
+            let mut rng = crate::tx::OsRng10;
+            let mut contribs = Vec::new();
+            let low = ::pczt::roles::low_level_signer::Signer::new(pczt);
+            let _ = low
+                .sign_ironwood_with(|_pczt_ref, bundle, _| -> Result<(), ::pczt::roles::low_level_signer::OrchardParseError> {
+                    for (idx, action) in bundle.actions().iter().enumerate() {
+                        if action.spend().spend_auth_sig().is_none() {
+                            let alpha = action
+                                .spend()
+                                .alpha()
+                                .as_ref()
+                                .expect("unsigned spend has alpha");
+                            let sig = ask.randomize(alpha).sign(&mut rng, &device_sighash);
+                            contribs.push((ZIGNER_POOL_IRONWOOD, idx as u32, <[u8; 64]>::from(&sig)));
+                        }
+                    }
+                    Ok(())
+                })
+                .expect("low level sign");
+            assert!(!contribs.is_empty(), "must sign at least one ironwood spend");
+            (encode_compact_resp("1", &contribs), request[3..].to_vec())
+        }
+
+        fn simulate_zigner_full_response(
+            retained_pczt_bytes: &[u8],
+            ask: &orchard::keys::SpendAuthorizingKey,
+            expected_sighash: &[u8; 32],
+        ) -> Vec<u8> {
+            let pczt = ::pczt::Pczt::parse(retained_pczt_bytes).expect("retained pczt parses");
+            let mut signer = ::pczt::roles::signer::Signer::new(pczt).expect("signer init");
+            let sighash = signer.shielded_sighash();
+            assert_eq!(&sighash, expected_sighash);
+            let mut rng = crate::tx::OsRng10;
+            let mut to_sign = Vec::new();
+            let p = ::pczt::Pczt::parse(retained_pczt_bytes).unwrap();
+            let _ = ::pczt::roles::low_level_signer::Signer::new(p)
+                .sign_ironwood_with(|_r, bundle, _| -> Result<(), ::pczt::roles::low_level_signer::OrchardParseError> {
+                    for (i, a) in bundle.actions().iter().enumerate() {
+                        if a.spend().spend_auth_sig().is_none() {
+                            let alpha = a.spend().alpha().as_ref().unwrap();
+                            to_sign.push((i, ask.randomize(alpha).sign(&mut rng, &sighash)));
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            for (idx, sig) in to_sign {
+                signer.apply_ironwood_signature(idx, sig).expect("apply sig");
+            }
+            let signed_bytes = signer.finish().serialize().expect("serialize signed pczt");
+            encode_full_resp(&signed_bytes)
+        }
+
+        #[test]
+        fn ironwood_airgap_shielded_send_compact_and_full_nu6_3() {
+            let (fvk, ask) = test_keys(11);
+            let (recip_fvk, _) = test_keys(22);
+            let recip = test_uaddr(&recip_fvk, true);
+            let (prepared, anchor) = single_note_witness(&fvk, 100_000);
+
+            let (req, state) = build_ironwood_airgap_pczt_and_request_with_params(
+                Nu63MainNet,
+                &fvk.to_bytes(),
+                prepared,
+                &recip,
+                50_000,
+                10_000,
+                anchor,
+                3_450_000,
+                NU6_3_BRANCH_ID,
+                MemoBytes::empty(),
+                true,
+            )
+            .expect("build ironwood airgap request");
+            assert_eq!(state.spend_count, 1);
+
+            // 1. Compact 0x05 -> 0x07 path
+            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let parsed_compact = parse_pczt_sign_response(&compact_resp).unwrap();
+            let retained_copy = state.retained_pczt_bytes.clone();
+            let sighash_copy = state.sighash;
+            let tx_compact = complete_ironwood_airgap_tx(state, &parsed_compact)
+                .expect("compact finalize produces verified V6 tx");
+            // V6 tx header starts with (6 | (1 << 31)) LE = [0x06, 0x00, 0x00, 0x80]
+            assert_eq!(&tx_compact[..4], &(6u32 | (1u32 << 31)).to_le_bytes());
+
+            // 2. Full 0x03 response path
+            let full_resp = simulate_zigner_full_response(&retained_copy, &ask, &sighash_copy);
+            let parsed_full = parse_pczt_sign_response(&full_resp).unwrap();
+            let state2 = IronwoodAirgapState {
+                retained_pczt_bytes: retained_copy,
+                sighash: sighash_copy,
+                spend_count: 1,
+            };
+            let tx_full = complete_ironwood_airgap_tx(state2, &parsed_full)
+                .expect("full finalize produces verified V6 tx");
+            assert_eq!(&tx_full[..4], &(6u32 | (1u32 << 31)).to_le_bytes());
+        }
+
+        #[test]
+        fn ironwood_airgap_shielded_send_with_memo_nu7() {
+            let (fvk, ask) = test_keys(13);
+            let (recip_fvk, _) = test_keys(24);
+            let recip = test_uaddr(&recip_fvk, true);
+            let (prepared, anchor) = single_note_witness(&fvk, 200_000);
+            let memo = MemoBytes::from_bytes(b"rotko-vps-invoice-42").unwrap();
+
+            let (req, state) = build_ironwood_airgap_pczt_and_request(
+                &fvk.to_bytes(),
+                prepared,
+                &recip,
+                100_000,
+                10_000,
+                anchor,
+                3_600_000,
+                NU7_BRANCH_ID,
+                memo,
+                true,
+            )
+            .expect("build NU7 memo ironwood airgap request");
+
+            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let parsed = parse_pczt_sign_response(&compact_resp).unwrap();
+            let tx = complete_ironwood_airgap_tx(state, &parsed)
+                .expect("NU7 memo compact finalize succeeds");
+            assert_eq!(&tx[..4], &(6u32 | (1u32 << 31)).to_le_bytes());
+        }
+
+        #[test]
+        fn ironwood_airgap_shielded_send_nu8_mainnet() {
+            let (fvk, ask) = test_keys(15);
+            let (recip_fvk, _) = test_keys(26);
+            let recip = test_uaddr(&recip_fvk, true);
+            // 0.10000000 ZEC at height 3,708,215 (matches live mainnet NU8)
+            let (prepared, anchor) = single_note_witness(&fvk, 10_000_000);
+
+            let (req, state) = build_ironwood_airgap_pczt_and_request(
+                &fvk.to_bytes(),
+                prepared,
+                &recip,
+                5_000_000,
+                10_000,
+                anchor,
+                3_708_215,
+                NU8_BRANCH_ID,
+                MemoBytes::empty(),
+                true,
+            )
+            .expect("build NU8 mainnet ironwood airgap request");
+
+            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let parsed = parse_pczt_sign_response(&compact_resp).unwrap();
+            let tx = complete_ironwood_airgap_tx(state, &parsed)
+                .expect("NU8 mainnet compact finalize succeeds");
+            assert_eq!(&tx[..4], &(6u32 | (1u32 << 31)).to_le_bytes());
+        }
+
+        #[test]
+        fn ironwood_airgap_transparent_withdrawal() {
+            let (fvk, ask) = test_keys(17);
+            let (prepared, anchor) = single_note_witness(&fvk, 500_000);
+            // Valid mainnet P2PKH address (hash160 = [0x11; 20])
+            let t_addr = zcash_transparent::address::TransparentAddress::PublicKeyHash([0x11; 20]);
+            let t_str = zcash_keys::encoding::encode_transparent_address(
+                &[0x1C, 0xB8],
+                &[0x1C, 0xBD],
+                &t_addr,
+            );
+
+            let (req, state) = build_ironwood_airgap_pczt_and_request(
+                &fvk.to_bytes(),
+                prepared,
+                &t_str,
+                100_000,
+                15_000,
+                anchor,
+                3_708_215,
+                NU8_BRANCH_ID,
+                MemoBytes::empty(),
+                true,
+            )
+            .expect("build z->t ironwood airgap request");
+
+            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let parsed = parse_pczt_sign_response(&compact_resp).unwrap();
+            let tx = complete_ironwood_airgap_tx(state, &parsed)
+                .expect("z->t compact finalize succeeds");
+            assert_eq!(&tx[..4], &(6u32 | (1u32 << 31)).to_le_bytes());
+        }
+
+        #[test]
+        fn ironwood_airgap_multinote_spend() {
+            let (fvk, ask) = test_keys(19);
+            let (recip_fvk, _) = test_keys(28);
+            let recip = test_uaddr(&recip_fvk, true);
+            let (prepared, anchor) = two_note_witness(&fvk, 60_000, 70_000);
+
+            let (req, state) = build_ironwood_airgap_pczt_and_request(
+                &fvk.to_bytes(),
+                prepared,
+                &recip,
+                100_000,
+                10_000,
+                anchor,
+                3_708_215,
+                NU8_BRANCH_ID,
+                MemoBytes::empty(),
+                true,
+            )
+            .expect("build multinote ironwood airgap request");
+            assert_eq!(state.spend_count, 2);
+
+            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let parsed = parse_pczt_sign_response(&compact_resp).unwrap();
+            let tx = complete_ironwood_airgap_tx(state, &parsed)
+                .expect("multinote compact finalize succeeds");
+            assert_eq!(&tx[..4], &(6u32 | (1u32 << 31)).to_le_bytes());
+        }
+
+        #[test]
+        fn ironwood_airgap_rejects_wrong_key_and_wrong_pool() {
+            let (fvk, _ask) = test_keys(31);
+            let (_, wrong_ask) = test_keys(99);
+            let (recip_fvk, _) = test_keys(32);
+            let recip = test_uaddr(&recip_fvk, true);
+            let (prepared, anchor) = single_note_witness(&fvk, 100_000);
+
+            let (req, state) = build_ironwood_airgap_pczt_and_request(
+                &fvk.to_bytes(),
+                prepared,
+                &recip,
+                50_000,
+                10_000,
+                anchor,
+                3_708_215,
+                NU8_BRANCH_ID,
+                MemoBytes::empty(),
+                true,
+            )
+            .unwrap();
+
+            // Wrong pool tag (Orchard = 0 instead of Ironwood = 1) must be refused
+            let bad_pool = ZignerPcztResponse::Compact {
+                version: "1".into(),
+                signatures: vec![SignatureContribution {
+                    pool: ZIGNER_POOL_ORCHARD,
+                    action_index: 0,
+                    signature: [0x55; 64],
+                }],
+            };
+            let retained_copy = state.retained_pczt_bytes.clone();
+            let sighash_copy = state.sighash;
+            assert!(complete_ironwood_airgap_tx(state, &bad_pool).is_err());
+
+            // Validly framed compact response signed by the WRONG spending key must fail closed
+            let (wrong_resp, _) = simulate_zigner_sign_compact(&req, &wrong_ask, &sighash_copy);
+            let parsed_wrong = parse_pczt_sign_response(&wrong_resp).unwrap();
+            let state2 = IronwoodAirgapState {
+                retained_pczt_bytes: retained_copy,
+                sighash: sighash_copy,
+                spend_count: 1,
+            };
+            assert!(complete_ironwood_airgap_tx(state2, &parsed_wrong).is_err());
+        }
+    }
+
 }

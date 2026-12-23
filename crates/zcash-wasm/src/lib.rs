@@ -5855,17 +5855,11 @@ pub fn complete_ironwood_pczt_core(
 ///
 /// # Returns
 /// Hex-encoded compact PCZT
-#[wasm_bindgen]
-pub fn redact_pczt_compact(pczt_hex: &str) -> Result<String, JsError> {
-    let bytes = hex_decode(pczt_hex).ok_or_else(|| JsError::new("invalid pczt hex"))?;
-    if crate::pq_transparent::is_pczt_v3(&bytes) {
-        // PCZT v3 for the device is already built unproven and compact.
-        crate::pq_transparent::parse_pczt_v3_any_network(&bytes).map_err(|e| JsError::new(&e))?;
-        return Ok(pczt_hex.to_string());
-    }
-    let pczt = pczt::Pczt::parse(&bytes)
-        .map_err(|e| JsError::new(&format!("pczt parse failed: {:?}", e)))?;
-
+/// Native core of [`redact_pczt_compact`]: applies signer redaction plus
+/// lossless `compact_resolvable_fields()` and `clear_anchor()` on both Orchard
+/// and Ironwood bundles so native callers (such as `zcli --airgap`) can build
+/// Zigner `0x05` compact PCZT requests without crossing the wasm boundary.
+pub fn redact_pczt_compact_pczt(pczt: pczt::Pczt) -> pczt::Pczt {
     // Standard signer redaction first (strips witnesses, spend note plaintext,
     // fvk). Then LOSSLESS compaction on top.
     let pczt = redact_pczt_for_signer(pczt);
@@ -5905,6 +5899,21 @@ pub fn redact_pczt_compact(pczt_hex: &str) -> Result<String, JsError> {
     });
 
     let pczt = redactor.finish();
+    pczt
+}
+
+#[wasm_bindgen]
+pub fn redact_pczt_compact(pczt_hex: &str) -> Result<String, JsError> {
+    let bytes = hex_decode(pczt_hex).ok_or_else(|| JsError::new("invalid pczt hex"))?;
+    if crate::pq_transparent::is_pczt_v3(&bytes) {
+        // PCZT v3 for the device is already built unproven and compact.
+        crate::pq_transparent::parse_pczt_v3_any_network(&bytes).map_err(|e| JsError::new(&e))?;
+        return Ok(pczt_hex.to_string());
+    }
+    let pczt = pczt::Pczt::parse(&bytes)
+        .map_err(|e| JsError::new(&format!("pczt parse failed: {:?}", e)))?;
+
+    let pczt = redact_pczt_compact_pczt(pczt);
 
     let serialized = pczt
         .serialize()
