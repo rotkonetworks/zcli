@@ -223,6 +223,22 @@ pub enum TxAction {
         #[arg(long)]
         airgap: bool,
 
+        /// with --airgap: finalize the signed transaction but do not broadcast it
+        #[arg(long, requires = "airgap")]
+        no_broadcast: bool,
+
+        /// with --airgap: also write the zigner sign request (hex) to this file
+        #[arg(long, requires = "airgap", value_name = "PATH")]
+        request_out: Option<std::path::PathBuf>,
+
+        /// with --airgap: read the signer response (hex) from this file instead of the camera or stdin
+        #[arg(long, requires = "airgap", value_name = "PATH")]
+        response_file: Option<std::path::PathBuf>,
+
+        /// with --airgap: write the finalized signed transaction (hex) to this file
+        #[arg(long, requires = "airgap", value_name = "PATH")]
+        tx_out: Option<std::path::PathBuf>,
+
         /// build and prove the transaction but do NOT broadcast it
         ///
         /// Ironwood sends only (i.e. at/after NU6.3). Proving is the expensive
@@ -312,8 +328,15 @@ pub enum SignerAction {
 
     /// scan QR code from webcam
     Scan {
-        /// camera device
-        #[arg(long, default_value = "/dev/video0", env = "ZCLI_CAM")]
+        /// camera device (/dev/videoN on Linux, camera index on macOS)
+        #[cfg_attr(
+            not(target_os = "macos"),
+            arg(long, default_value = "/dev/video0", env = "ZCLI_CAM")
+        )]
+        #[cfg_attr(
+            target_os = "macos",
+            arg(long, default_value = "default", env = "ZCLI_CAM")
+        )]
         device: String,
 
         /// timeout in seconds

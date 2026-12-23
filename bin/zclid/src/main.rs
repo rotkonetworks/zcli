@@ -158,13 +158,37 @@ async fn main() -> anyhow::Result<()> {
     // derive keys — either full custody (spending key) or view-only (FVK only)
     let (fvk, spending_key) = if args.view_only {
         // view-only: FVK required — spending key never touches memory
-        let fvk_hex = args.fvk.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("--view-only requires --fvk <hex> (use `zcli export --fvk` to get it)")
-        })?;
-        let bytes = hex::decode(fvk_hex).map_err(|e| anyhow::anyhow!("invalid FVK hex: {}", e))?;
-        let fvk_arr: [u8; 96] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("FVK must be 96 bytes"))?;
+        // FVK source: --fvk / ZCLI_FVK if given, otherwise the FVK stored in the
+        // watch-only wallet (~/.zcli/watch, written by `zcli init import-fvk`).
+        // The stored key is read straight from the db and never printed.
+        let fvk_arr: [u8; 96] = match args.fvk.as_ref() {
+            Some(fvk_hex) => {
+                let bytes =
+                    hex::decode(fvk_hex).map_err(|e| anyhow::anyhow!("invalid FVK hex: {}", e))?;
+                bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("FVK must be 96 bytes"))?
+            }
+            None => {
+                let watch_path = zecli::wallet::Wallet::watch_path();
+                let stored = {
+                    let watch = zecli::wallet::Wallet::open(&watch_path).map_err(|e| {
+                        anyhow::anyhow!("cannot open watch wallet {}: {}", watch_path, e)
+                    })?;
+                    watch.get_fvk_bytes().map_err(|e| {
+                        anyhow::anyhow!("cannot read FVK from {}: {}", watch_path, e)
+                    })?
+                };
+                let arr = stored.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--view-only needs --fvk <hex> / ZCLI_FVK or an FVK imported into {} (run `zcli init import-fvk`)",
+                        watch_path
+                    )
+                })?;
+                info!("view-only: loaded stored FVK from {}", watch_path);
+                arr
+            }
+        };
         let fvk = orchard::keys::FullViewingKey::from_bytes(&fvk_arr)
             .ok_or_else(|| anyhow::anyhow!("invalid FVK"))?;
         info!("mode: view-only (FVK only, spending key never loaded)");

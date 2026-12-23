@@ -53,7 +53,7 @@ pub const NU6_3_BRANCH_ID: u32 = 0x37a5_165b;
 /// On shortfall the error names the orchard balance if there is one — a wallet
 /// mid-turnstile has value it can see but not spend from here, and the fix
 /// (`zcli tx migrate`) is not guessable from "insufficient funds".
-fn select_ironwood_notes(notes: &[WalletNote], target: u64) -> Result<Vec<WalletNote>, Error> {
+pub(crate) fn select_ironwood_notes(notes: &[WalletNote], target: u64) -> Result<Vec<WalletNote>, Error> {
     let orchard_zat: u64 = notes
         .iter()
         .filter(|n| n.pool == Pool::Orchard)
