@@ -328,8 +328,15 @@ pub enum SignerAction {
 
     /// scan QR code from webcam
     Scan {
-        /// camera device
-        #[arg(long, default_value = "/dev/video0", env = "ZCLI_CAM")]
+        /// camera device (/dev/videoN on Linux, camera index on macOS)
+        #[cfg_attr(
+            not(target_os = "macos"),
+            arg(long, default_value = "/dev/video0", env = "ZCLI_CAM")
+        )]
+        #[cfg_attr(
+            target_os = "macos",
+            arg(long, default_value = "default", env = "ZCLI_CAM")
+        )]
         device: String,
 
         /// timeout in seconds

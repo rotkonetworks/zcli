@@ -5,7 +5,6 @@ pub mod pczt;
 pub mod tx;
 
 #[cfg(feature = "cli")]
-#[cfg(target_os = "linux")]
 pub mod cam;
 #[cfg(feature = "cli")]
 pub mod client;

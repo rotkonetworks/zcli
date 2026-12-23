@@ -65,28 +65,7 @@ fn display_qr(data: &[u8]) {
 
 /// read response: try webcam QR scan, fall back to hex paste
 fn read_response() -> Result<Vec<u8>, Error> {
-    #[cfg(target_os = "linux")]
-    {
-        let cam_device = std::env::var("ZCLI_CAM").unwrap_or_else(|_| "/dev/video0".into());
-        if std::path::Path::new(&cam_device).exists() {
-            eprintln!("hold zigner QR up to camera ({})...", cam_device);
-            eprintln!("(press Ctrl+C to cancel, or set ZCLI_CAM=none to skip)");
-            if cam_device != "none" {
-                match crate::cam::scan_qr(&cam_device, 60) {
-                    Ok(data) => {
-                        eprintln!("\rQR decoded ({} bytes)                    ", data.len());
-                        return Ok(data);
-                    }
-                    Err(e) => {
-                        eprintln!("\rcamera scan failed: {}                    ", e);
-                        eprintln!("falling back to manual input...");
-                    }
-                }
-            }
-        }
-    }
-
-    read_response_manual()
+    crate::cam::scan_or_manual(crate::cam::ScanTarget::AirgapResponse, read_response_manual)
 }
 
 /// manual response input: hex string or file path

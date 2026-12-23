@@ -6,7 +6,6 @@ use clap::Parser;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
-#[cfg(target_os = "linux")]
 use zecli::cam;
 use zecli::{address, client, frost_qr, key, notes_export, ops, quic, wallet, witness};
 
@@ -1950,12 +1949,14 @@ async fn cmd_merchant(cli: &Cli, mainnet: bool, action: &MerchantAction) -> Resu
 }
 
 fn cmd_scan(cli: &Cli, device: &str, timeout: u64) -> Result<(), Error> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        return Err(Error::Other("webcam scanning requires linux".into()));
+        return Err(Error::Other(
+            "webcam scanning requires linux or macos".into(),
+        ));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if !cli.json {
             eprintln!("scanning QR from {}... ({}s timeout)", device, timeout);
@@ -2017,32 +2018,7 @@ fn cmd_import_fvk(cli: &Cli, mainnet: bool, hex_input: Option<&str>) -> Result<(
         hex::decode(hex_str.trim()).map_err(|e| Error::Other(format!("invalid hex: {}", e)))?
     } else {
         // try webcam scan or manual input
-        #[cfg(target_os = "linux")]
-        {
-            let cam_device = std::env::var("ZCLI_CAM").unwrap_or_else(|_| "/dev/video0".into());
-            if cam_device != "none" && std::path::Path::new(&cam_device).exists() {
-                eprintln!("show zigner FVK export QR to camera ({})...", cam_device);
-                match cam::scan_qr(&cam_device, 60) {
-                    Ok(d) => {
-                        eprintln!("QR decoded ({} bytes)", d.len());
-                        d
-                    }
-                    Err(e) => {
-                        eprintln!("camera scan failed: {}", e);
-                        eprintln!("enter FVK export hex:");
-                        read_hex_line()?
-                    }
-                }
-            } else {
-                eprintln!("enter FVK export hex:");
-                read_hex_line()?
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            eprintln!("enter FVK export hex:");
-            read_hex_line()?
-        }
+        cam::scan_or_manual(cam::ScanTarget::FvkExport, read_hex_line)?
     };
 
     let (fvk_bytes, is_mainnet, account, label) = ops::airgap::parse_fvk_export(&data)?;
