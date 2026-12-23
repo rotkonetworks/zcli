@@ -143,12 +143,21 @@ fn parse_zcash_accounts_cbor(data: &[u8]) -> Result<([u8; 96], bool, u32, String
         return Err(Error::Other("expected CBOR key 1".into()));
     }
     offset += 1;
-    if data.get(offset) != Some(&0x50) {
-        return Err(Error::Other(
-            "expected bytes(16) for seed fingerprint".into(),
-        ));
+    // seed fingerprint: legacy exports used 16 bytes (CBOR 0x50), current
+    // zigner / Keystone exports use the 32-byte ZIP-32 fingerprint
+    // (CBOR 0x58 0x20). It is only skipped, so accept either length.
+    match data.get(offset) {
+        Some(&0x50) => offset += 1 + 16,
+        Some(&0x58) if data.get(offset + 1) == Some(&0x20) => offset += 2 + 32,
+        _ => {
+            return Err(Error::Other(
+                "expected bytes(16) or bytes(32) for seed fingerprint".into(),
+            ))
+        }
     }
-    offset += 1 + 16;
+    if offset > data.len() {
+        return Err(Error::Other("CBOR truncated in seed fingerprint".into()));
+    }
 
     // key 2: accounts array
     if data.get(offset) != Some(&0x02) {
@@ -169,6 +178,8 @@ fn parse_zcash_accounts_cbor(data: &[u8]) -> Result<([u8; 96], bool, u32, String
     let map_size = match data.get(offset) {
         Some(&0xa2) => 2,
         Some(&0xa3) => 3,
+        // zigner adds key 4 (zid pubkey) on top of the optional name
+        Some(&0xa4) => 4,
         _ => return Err(Error::Other("expected CBOR map for account".into())),
     };
     offset += 1;
@@ -877,5 +888,146 @@ mod tests {
             err.to_string().contains("invalid FVK bytes"),
             "expected FVK validation past the gate, got: {err}"
         );
+    }
+
+    // -- zigner zcash-accounts UR export --
+
+    /// synthetic orchard-only UFVK (never a real wallet)
+    fn test_ufvk(seed_byte: u8) -> (String, [u8; 96]) {
+        use zcash_address::unified::{self, Encoding};
+        let sk = orchard::keys::SpendingKey::from_zip32_seed(
+            &[seed_byte; 64],
+            133,
+            zip32::AccountId::ZERO,
+        )
+        .unwrap();
+        let fvk = orchard::keys::FullViewingKey::from(&sk);
+        let fvk_bytes = fvk.to_bytes();
+        let ufvk = unified::Ufvk::try_from_items(
+            unified::Revision::R0,
+            vec![unified::Uitem::Data(unified::Fvk::Orchard(fvk_bytes))],
+        )
+        .unwrap()
+        .encode(&zcash_protocol::consensus::NetworkType::Main);
+        (ufvk, fvk_bytes)
+    }
+
+    fn cbor_text(out: &mut Vec<u8>, s: &str) {
+        let b = s.as_bytes();
+        if b.len() < 24 {
+            out.push(0x60 + b.len() as u8);
+        } else if b.len() < 256 {
+            out.push(0x78);
+            out.push(b.len() as u8);
+        } else {
+            out.push(0x79);
+            out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(b);
+    }
+
+    /// mirror zigner's export_zcash_fvk CBOR layout
+    fn zcash_accounts_cbor(
+        ufvk: &str,
+        fingerprint_len: usize,
+        account: u8,
+        label: Option<&str>,
+        zid: bool,
+    ) -> Vec<u8> {
+        let mut c = vec![0xa2, 0x01];
+        if fingerprint_len == 16 {
+            c.push(0x50);
+        } else {
+            c.push(0x58);
+            c.push(fingerprint_len as u8);
+        }
+        c.extend(std::iter::repeat(0xab).take(fingerprint_len));
+        c.extend_from_slice(&[0x02, 0x81, 0xd9, 0xc0, 0x33]);
+        let entries = 2 + label.is_some() as u8 + zid as u8;
+        c.push(0xa0 + entries);
+        c.push(0x01);
+        cbor_text(&mut c, ufvk);
+        c.extend_from_slice(&[0x02, account]);
+        if let Some(l) = label {
+            c.push(0x03);
+            cbor_text(&mut c, l);
+        }
+        if zid {
+            c.extend_from_slice(&[0x04, 0x58, 0x20]);
+            c.extend(std::iter::repeat(0xcd).take(32));
+        }
+        c
+    }
+
+    fn ur_of(cbor: &[u8]) -> String {
+        ur::ur::encode(cbor, &ur::ur::Type::Custom("zcash-accounts".into()))
+    }
+
+    #[test]
+    fn parses_zigner_ur_with_32_byte_seed_fingerprint() {
+        let (ufvk, fvk) = test_ufvk(7);
+        let ur = ur_of(&zcash_accounts_cbor(&ufvk, 32, 0, None, false));
+        let (got, mainnet, account, label) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert!(mainnet);
+        assert_eq!(account, 0);
+        assert_eq!(label, "");
+    }
+
+    #[test]
+    fn parses_zigner_ur_with_name_and_zid() {
+        let (ufvk, fvk) = test_ufvk(9);
+        let ur = ur_of(&zcash_accounts_cbor(&ufvk, 32, 3, Some("custody"), true));
+        let (got, _, account, label) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert_eq!(account, 3);
+        assert_eq!(label, "custody");
+
+        // zid without a name: map(3) whose third entry is key 4
+        let ur = ur_of(&zcash_accounts_cbor(&ufvk, 32, 1, None, true));
+        let (got, _, account, label) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert_eq!(account, 1);
+        assert_eq!(label, "");
+    }
+
+    #[test]
+    fn parses_legacy_ur_with_16_byte_seed_fingerprint() {
+        let (ufvk, fvk) = test_ufvk(11);
+        let ur = ur_of(&zcash_accounts_cbor(&ufvk, 16, 0, Some("legacy"), false));
+        let (got, _, _, label) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert_eq!(label, "legacy");
+    }
+
+    #[test]
+    fn rejects_other_seed_fingerprint_lengths() {
+        let (ufvk, _) = test_ufvk(13);
+        let ur = ur_of(&zcash_accounts_cbor(&ufvk, 20, 0, None, false));
+        let err = parse_fvk_export(ur.as_bytes()).unwrap_err().to_string();
+        assert!(err.contains("seed fingerprint"), "{err}");
+    }
+
+    #[cfg(feature = "cli")]
+    /// The macOS camera helper returns the QR text; cam::decode_payload must
+    /// hand the UR string through unchanged (it is not hex), including an
+    /// export whose UR is 896 bytes, the size seen in the live scan.
+    #[test]
+    fn camera_decoded_ur_text_reaches_fvk_parser() {
+        let (ufvk, fvk) = test_ufvk(17);
+        let mut label = String::from("rotko-rental");
+        let mut ur = ur_of(&zcash_accounts_cbor(&ufvk, 32, 0, Some(&label), true));
+        // pad the label so the UR string is exactly 896 bytes
+        while ur.len() < 896 {
+            label.push('x');
+            ur = ur_of(&zcash_accounts_cbor(&ufvk, 32, 0, Some(&label), true));
+        }
+        assert_eq!(ur.len(), 896, "test fixture should hit the 896-byte shape");
+        let scanned = format!("  {}\n", ur);
+        let payload = crate::cam::decode_payload(scanned.as_bytes()).unwrap();
+        assert_eq!(payload, ur.as_bytes());
+        let (got, _, _, got_label) = parse_fvk_export(&payload).unwrap();
+        assert_eq!(got, fvk);
+        assert_eq!(got_label, label);
     }
 }
