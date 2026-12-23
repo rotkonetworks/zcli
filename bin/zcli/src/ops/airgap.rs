@@ -313,7 +313,6 @@ pub async fn send_airgap_with_fvk(
 
     let fvk_bytes = fvk.to_bytes();
     let recipient_owned = recipient.to_string();
-    let recipient_str = recipient.to_string();
 
     let (qr_data, pczt_state) = tokio::task::spawn_blocking(move || {
         pczt::build_ironwood_airgap_pczt_and_request(
@@ -401,7 +400,7 @@ pub async fn send_airgap_with_fvk(
             txid: result.txid.clone(),
             amount: amount_zat,
             fee,
-            recipient: recipient_str.clone(),
+            recipient: recipient.to_string(),
             tx_type: tx_type.into(),
             block_height: 0,
             memo: if transparent { None } else { memo.map(String::from) },
@@ -419,7 +418,7 @@ pub async fn send_airgap_with_fvk(
                 "txid": result.txid,
                 "amount_zat": amount_zat,
                 "fee_zat": fee,
-                "recipient": recipient_str,
+                "recipient": recipient,
                 "type": tx_type,
                 "success": result.is_success(),
                 "error": result.error_message,
@@ -551,7 +550,7 @@ mod io_tests {
             .unwrap()
             .shielded_sighash();
         assert_eq!(device_sighash, state.sighash);
-        let mut rng = crate::tx::OsRng10;
+        let rng = crate::tx::OsRng10;
         let mut resp = vec![0x53, 0x04, 0x07, 1, b'1'];
         let mut contribs = Vec::new();
         let _ = ::pczt::roles::low_level_signer::Signer::new(pczt_obj)
@@ -559,7 +558,7 @@ mod io_tests {
                 for (i, a) in bundle.actions().iter().enumerate() {
                     if a.spend().spend_auth_sig().is_none() {
                         let alpha = a.spend().alpha().as_ref().unwrap();
-                        let sig = <[u8; 64]>::from(&ask.randomize(alpha).sign(&mut rng, &device_sighash));
+                        let sig = <[u8; 64]>::from(&ask.randomize(alpha).sign(rng, &device_sighash));
                         contribs.push((1u8, i as u32, sig));
                     }
                 }

@@ -132,22 +132,7 @@ fn scan_qr_zbarcam(device: &str, timeout_secs: u64) -> Result<Vec<u8>, Error> {
         .output()
         .map_err(|e| Error::Other(format!("spawn zbarcam: {}", e)))?;
 
-    let text = String::from_utf8_lossy(&output.stdout);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(Error::Other("zbarcam: no QR detected".into()));
-    }
-
-    let line = trimmed.lines().next().unwrap_or("");
-    eprintln!("QR decoded ({} bytes)", line.len());
-
-    // try hex decode first (zigner binary QR data)
-    if let Ok(bytes) = hex::decode(line) {
-        return Ok(bytes);
-    }
-
-    // return raw bytes (e.g. UR strings)
-    Ok(line.as_bytes().to_vec())
+    decode_payload(&output.stdout).map_err(|_| Error::Other("zbarcam: no QR detected".into()))
 }
 
 /// map a camera selector to the helper's camera index argument.

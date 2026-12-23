@@ -151,8 +151,7 @@ fn parse_zcash_accounts_cbor(data: &[u8]) -> Result<([u8; 96], bool, u32, String
 
     let mut accounts: Option<(usize, usize)> = None;
     for _ in 0..top {
-        let key = cbor_read_uint(data, &mut offset).ok();
-        match key {
+        match cbor_read_map_key(data, &mut offset)? {
             // key 2: accounts array
             Some(2) => {
                 let count = cbor_read_len(data, &mut offset, 4)
@@ -187,8 +186,7 @@ fn parse_zcash_accounts_cbor(data: &[u8]) -> Result<([u8; 96], bool, u32, String
     let mut account = 0u32;
     let mut label = String::new();
     for _ in 0..entries {
-        let key = cbor_read_uint(data, &mut offset).ok();
-        match key {
+        match cbor_read_map_key(data, &mut offset)? {
             Some(1) => ufvk_str = Some(cbor_read_text(data, &mut offset)?),
             Some(2) => account = cbor_read_uint(data, &mut offset)?,
             Some(3) => label = cbor_read_text(data, &mut offset)?,
@@ -255,113 +253,82 @@ fn cbor_read_len(data: &[u8], offset: &mut usize, major: u8) -> Result<usize, Er
     usize::try_from(arg).map_err(|_| Error::Other("CBOR length too large".into()))
 }
 
-/// skip one CBOR item of any type (definite lengths only)
+/// Read a map key: returns `Ok(Some(k))` for a uint key, or skips any other
+/// key item and returns `Ok(None)` so the caller's fallback skips its value.
+fn cbor_read_map_key(data: &[u8], offset: &mut usize) -> Result<Option<u32>, Error> {
+    let header = *data
+        .get(*offset)
+        .ok_or_else(|| Error::Other("CBOR truncated".into()))?;
+    if (header >> 5) == 0 {
+        return cbor_read_uint(data, offset).map(Some);
+    }
+    cbor_skip(data, offset)?;
+    Ok(None)
+}
+
+/// skip one CBOR item of any type (definite lengths only, bounded depth)
 fn cbor_skip(data: &[u8], offset: &mut usize) -> Result<(), Error> {
+    cbor_skip_depth(data, offset, 32)
+}
+
+fn cbor_skip_depth(data: &[u8], offset: &mut usize, depth: usize) -> Result<(), Error> {
+    if depth == 0 {
+        return Err(Error::Other("CBOR nesting too deep".into()));
+    }
     let (major, arg) = cbor_read_head(data, offset)?;
     let arg = usize::try_from(arg).map_err(|_| Error::Other("CBOR length too large".into()))?;
     match major {
         0 | 1 | 7 => Ok(()),
         2 | 3 => {
-            if *offset + arg > data.len() {
-                return Err(Error::Other("CBOR truncated".into()));
-            }
-            *offset += arg;
+            let end = offset
+                .checked_add(arg)
+                .filter(|&end| end <= data.len())
+                .ok_or_else(|| Error::Other("CBOR truncated".into()))?;
+            *offset = end;
             Ok(())
         }
         4 => {
             for _ in 0..arg {
-                cbor_skip(data, offset)?;
+                cbor_skip_depth(data, offset, depth - 1)?;
             }
             Ok(())
         }
         5 => {
-            for _ in 0..arg.saturating_mul(2) {
-                cbor_skip(data, offset)?;
+            for _ in 0..arg {
+                cbor_skip_depth(data, offset, depth - 1)?;
+                cbor_skip_depth(data, offset, depth - 1)?;
             }
             Ok(())
         }
-        6 => cbor_skip(data, offset),
+        6 => cbor_skip_depth(data, offset, depth - 1),
         _ => Err(Error::Other("CBOR: unsupported item".into())),
     }
 }
 
 fn cbor_read_text(data: &[u8], offset: &mut usize) -> Result<String, Error> {
-    let header = *data
-        .get(*offset)
-        .ok_or_else(|| Error::Other("CBOR truncated".into()))?;
-    let major = header >> 5;
-    let additional = header & 0x1f;
-    if major != 3 {
-        return Err(Error::Other(format!(
-            "expected CBOR text string, got major {}",
-            major
-        )));
-    }
-    *offset += 1;
-
-    let len = match additional {
-        n @ 0..=23 => n as usize,
-        24 => {
-            let l = *data
-                .get(*offset)
-                .ok_or_else(|| Error::Other("CBOR truncated".into()))? as usize;
-            *offset += 1;
-            l
-        }
-        25 => {
-            if *offset + 2 > data.len() {
-                return Err(Error::Other("CBOR truncated".into()));
-            }
-            let l = u16::from_be_bytes([data[*offset], data[*offset + 1]]) as usize;
-            *offset += 2;
-            l
-        }
-        _ => return Err(Error::Other("CBOR: unsupported text length".into())),
-    };
-
-    if *offset + len > data.len() {
-        return Err(Error::Other("CBOR text extends beyond data".into()));
-    }
-    let s = std::str::from_utf8(&data[*offset..*offset + len])
+    let len = cbor_read_len(data, offset, 3)?;
+    let end = offset
+        .checked_add(len)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| Error::Other("CBOR text extends beyond data".into()))?;
+    let s = std::str::from_utf8(&data[*offset..end])
         .map_err(|_| Error::Other("CBOR text not valid UTF-8".into()))?
         .to_string();
-    *offset += len;
+    *offset = end;
     Ok(s)
 }
 
 fn cbor_read_uint(data: &[u8], offset: &mut usize) -> Result<u32, Error> {
-    let header = *data
-        .get(*offset)
-        .ok_or_else(|| Error::Other("CBOR truncated".into()))?;
-    let major = header >> 5;
-    let additional = header & 0x1f;
+    let start = *offset;
+    let (major, arg) = cbor_read_head(data, offset)?;
     if major != 0 {
+        *offset = start;
         return Err(Error::Other(format!(
             "expected CBOR uint, got major {}",
             major
         )));
     }
-    *offset += 1;
-
-    match additional {
-        n @ 0..=23 => Ok(n as u32),
-        24 => {
-            let v = *data
-                .get(*offset)
-                .ok_or_else(|| Error::Other("CBOR truncated".into()))? as u32;
-            *offset += 1;
-            Ok(v)
-        }
-        25 => {
-            if *offset + 2 > data.len() {
-                return Err(Error::Other("CBOR truncated".into()));
-            }
-            let v = u16::from_be_bytes([data[*offset], data[*offset + 1]]) as u32;
-            *offset += 2;
-            Ok(v)
-        }
-        _ => Err(Error::Other("CBOR: unsupported uint size".into())),
-    }
+    u32::try_from(arg).map_err(|_| Error::Other("CBOR: uint exceeds u32".into()))
 }
 
 fn decode_ufvk(ufvk: &str) -> Result<([u8; 96], bool), Error> {
@@ -1179,14 +1146,13 @@ where
         .serialize()
         .map_err(|e| Error::Transaction(format!("serialize retained PCZT: {e:?}")))?;
 
-    // Compute sighash from the signer-redacted PCZT (before compact field
-    // clearing), matching `zafu_wasm::build_ironwood_send_pczt`.
-    let signer_redacted = zafu_wasm::redact_pczt_for_signer(built.pczt.clone());
-    let sighash = pczt::roles::signer::Signer::new(signer_redacted)
-        .map_err(|e| Error::Transaction(format!("signer init for sighash: {e:?}")))?
-        .shielded_sighash();
-
-    let compact_pczt = zafu_wasm::redact_pczt_compact_pczt(built.pczt);
+    // Redact once, compute the shielded sighash before field compaction
+    // (matching `zafu_wasm::build_ironwood_send_pczt`), then compact for Zigner.
+    let signer_redacted = zafu_wasm::redact_pczt_for_signer(built.pczt);
+    let signer = pczt::roles::signer::Signer::new(signer_redacted)
+        .map_err(|e| Error::Transaction(format!("signer init for sighash: {e:?}")))?;
+    let sighash = signer.shielded_sighash();
+    let compact_pczt = zafu_wasm::compact_redacted_pczt(signer.finish());
     let compact_bytes = compact_pczt
         .serialize()
         .map_err(|e| Error::Transaction(format!("serialize compact PCZT: {e:?}")))?;
@@ -1223,6 +1189,12 @@ pub fn complete_ironwood_airgap_tx(
                     return Err(Error::Transaction(format!(
                         "unexpected value pool {} in ironwood airgap response (expected {} = ironwood)",
                         c.pool, ZIGNER_POOL_IRONWOOD
+                    )));
+                }
+                if indices.contains(&c.action_index) {
+                    return Err(Error::Transaction(format!(
+                        "duplicate ironwood action index {} in zigner compact response",
+                        c.action_index
                     )));
                 }
                 sigs.push(c.signature);
@@ -1604,6 +1576,22 @@ mod tests {
         assert_eq!(got, fvk);
         assert_eq!(account, 4);
         assert_eq!(label, "future");
+
+        // Non-uint map keys (e.g. a text key) must skip BOTH key and value.
+        let mut acct = vec![0xd9, 0xc0, 0x33, 0xa3];
+        cbor_text(&mut acct, "ext");
+        cbor_text(&mut acct, "ignored");
+        acct.push(0x01);
+        cbor_text(&mut acct, &ufvk);
+        acct.extend_from_slice(&[0x02, 0x04]);
+        let mut top = vec![0xa2, 0x01, 0x50];
+        top.extend_from_slice(&[0xaa; 16]);
+        top.extend_from_slice(&[0x02, 0x81]);
+        top.extend_from_slice(&acct);
+        let (got2, _, account2, label2) = parse_fvk_export(ur_of(&top).as_bytes()).unwrap();
+        assert_eq!(got2, fvk);
+        assert_eq!(account2, 4);
+        assert_eq!(label2, "");
     }
 
     #[test]
@@ -1852,14 +1840,13 @@ mod tests {
         /// Simulates Zigner 0.20 device-side signing of a `[0x53, 0x04, 0x05]` compact
         /// ironwood PCZT request: parses the compact PCZT, runs `resolve_fields()`,
         /// recomputes the shielded sighash from the resolved PCZT, signs every
-        /// unsigned ironwood spend with `ask`, and returns BOTH:
-        ///   - `0x07` compact signatures-only response bytes
-        ///   - `0x03` full signed PCZT response bytes
+        /// unsigned ironwood spend with `ask`, and returns the `0x07` compact
+        /// signatures-only response bytes.
         fn simulate_zigner_sign_compact(
             request: &[u8],
             ask: &orchard::keys::SpendAuthorizingKey,
             expected_sighash: &[u8; 32],
-        ) -> (Vec<u8>, Vec<u8>) {
+        ) -> Vec<u8> {
             assert_eq!(&request[..3], &[0x53, 0x04, 0x05]);
             let mut pczt = ::pczt::Pczt::parse(&request[3..]).expect("compact pczt parses");
             pczt.resolve_fields().expect("compact resolve_fields succeeds");
@@ -1871,7 +1858,7 @@ mod tests {
                 "device recomputed sighash must match wallet sighash"
             );
 
-            let mut rng = crate::tx::OsRng10;
+            let rng = crate::tx::OsRng10;
             let mut contribs = Vec::new();
             let low = ::pczt::roles::low_level_signer::Signer::new(pczt);
             let _ = low
@@ -1883,7 +1870,7 @@ mod tests {
                                 .alpha()
                                 .as_ref()
                                 .expect("unsigned spend has alpha");
-                            let sig = ask.randomize(alpha).sign(&mut rng, &device_sighash);
+                            let sig = ask.randomize(alpha).sign(rng, &device_sighash);
                             contribs.push((ZIGNER_POOL_IRONWOOD, idx as u32, <[u8; 64]>::from(&sig)));
                         }
                     }
@@ -1891,7 +1878,7 @@ mod tests {
                 })
                 .expect("low level sign");
             assert!(!contribs.is_empty(), "must sign at least one ironwood spend");
-            (encode_compact_resp("1", &contribs), request[3..].to_vec())
+            encode_compact_resp("1", &contribs)
         }
 
         fn simulate_zigner_full_response(
@@ -1903,7 +1890,7 @@ mod tests {
             let mut signer = ::pczt::roles::signer::Signer::new(pczt).expect("signer init");
             let sighash = signer.shielded_sighash();
             assert_eq!(&sighash, expected_sighash);
-            let mut rng = crate::tx::OsRng10;
+            let rng = crate::tx::OsRng10;
             let mut to_sign = Vec::new();
             let p = ::pczt::Pczt::parse(retained_pczt_bytes).unwrap();
             let _ = ::pczt::roles::low_level_signer::Signer::new(p)
@@ -1911,7 +1898,7 @@ mod tests {
                     for (i, a) in bundle.actions().iter().enumerate() {
                         if a.spend().spend_auth_sig().is_none() {
                             let alpha = a.spend().alpha().as_ref().unwrap();
-                            to_sign.push((i, ask.randomize(alpha).sign(&mut rng, &sighash)));
+                            to_sign.push((i, ask.randomize(alpha).sign(rng, &sighash)));
                         }
                     }
                     Ok(())
@@ -1948,7 +1935,7 @@ mod tests {
             assert_eq!(state.spend_count, 1);
 
             // 1. Compact 0x05 -> 0x07 path
-            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let compact_resp = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
             let parsed_compact = parse_pczt_sign_response(&compact_resp).unwrap();
             let retained_copy = state.retained_pczt_bytes.clone();
             let sighash_copy = state.sighash;
@@ -1992,7 +1979,7 @@ mod tests {
             )
             .expect("build NU7 memo ironwood airgap request");
 
-            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let compact_resp = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
             let parsed = parse_pczt_sign_response(&compact_resp).unwrap();
             let tx = complete_ironwood_airgap_tx(state, &parsed)
                 .expect("NU7 memo compact finalize succeeds");
@@ -2021,7 +2008,7 @@ mod tests {
             )
             .expect("build NU8 mainnet ironwood airgap request");
 
-            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let compact_resp = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
             let parsed = parse_pczt_sign_response(&compact_resp).unwrap();
             let tx = complete_ironwood_airgap_tx(state, &parsed)
                 .expect("NU8 mainnet compact finalize succeeds");
@@ -2054,7 +2041,7 @@ mod tests {
             )
             .expect("build z->t ironwood airgap request");
 
-            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let compact_resp = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
             let parsed = parse_pczt_sign_response(&compact_resp).unwrap();
             let tx = complete_ironwood_airgap_tx(state, &parsed)
                 .expect("z->t compact finalize succeeds");
@@ -2083,7 +2070,7 @@ mod tests {
             .expect("build multinote ironwood airgap request");
             assert_eq!(state.spend_count, 2);
 
-            let (compact_resp, _) = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
+            let compact_resp = simulate_zigner_sign_compact(&req, &ask, &state.sighash);
             let parsed = parse_pczt_sign_response(&compact_resp).unwrap();
             let tx = complete_ironwood_airgap_tx(state, &parsed)
                 .expect("multinote compact finalize succeeds");
@@ -2126,14 +2113,37 @@ mod tests {
             assert!(complete_ironwood_airgap_tx(state, &bad_pool).is_err());
 
             // Validly framed compact response signed by the WRONG spending key must fail closed
-            let (wrong_resp, _) = simulate_zigner_sign_compact(&req, &wrong_ask, &sighash_copy);
+            let wrong_resp = simulate_zigner_sign_compact(&req, &wrong_ask, &sighash_copy);
             let parsed_wrong = parse_pczt_sign_response(&wrong_resp).unwrap();
             let state2 = IronwoodAirgapState {
-                retained_pczt_bytes: retained_copy,
+                retained_pczt_bytes: retained_copy.clone(),
                 sighash: sighash_copy,
                 spend_count: 1,
             };
             assert!(complete_ironwood_airgap_tx(state2, &parsed_wrong).is_err());
+
+            // Duplicate action_index entries in a compact response must fail closed
+            let dup_idx = ZignerPcztResponse::Compact {
+                version: "1".into(),
+                signatures: vec![
+                    SignatureContribution {
+                        pool: ZIGNER_POOL_IRONWOOD,
+                        action_index: 0,
+                        signature: [0x11; 64],
+                    },
+                    SignatureContribution {
+                        pool: ZIGNER_POOL_IRONWOOD,
+                        action_index: 0,
+                        signature: [0x22; 64],
+                    },
+                ],
+            };
+            let state3 = IronwoodAirgapState {
+                retained_pczt_bytes: retained_copy,
+                sighash: sighash_copy,
+                spend_count: 2,
+            };
+            assert!(complete_ironwood_airgap_tx(state3, &dup_idx).is_err());
         }
     }
 
