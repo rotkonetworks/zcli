@@ -103,7 +103,7 @@ fn parse_fvk_from_ur(ur_str: &str) -> Result<([u8; 96], bool, u32, String), Erro
         ur::ur::decode(ur_str).map_err(|e| Error::Other(format!("UR decode: {}", e)))?;
 
     // try parsing as zcash-accounts CBOR (Keystone/Zashi format from zigner)
-    if payload.first() == Some(&0xa2) {
+    if payload.first() == Some(&0xa2) || payload.get(..3) == Some(&[0xd9, 0xc0, 0x31]) {
         return parse_zcash_accounts_cbor(&payload);
     }
 
@@ -129,87 +129,160 @@ fn parse_fvk_from_ur(ur_str: &str) -> Result<([u8; 96], bool, u32, String), Erro
     )))
 }
 
-/// parse zcash-accounts CBOR (Keystone/Zashi format)
+/// parse zcash-accounts CBOR (Keystone/Zashi format, as exported by zigner)
+///
+/// Top level: { 1: bstr seed_fingerprint, 2: [ account, ... ] }
+/// Account:   #6.49203({ 1: tstr ufvk, 2: uint index, ? 3: tstr name,
+///                       ? 4: bstr zid, ? 5: bstr bonsai_pubkey, ... })
+///
+/// zigner 0.20 adds key 5 (40-byte Bonsai PQ pubkey), so the account map has
+/// up to 5 entries. Fields are read by key and any unknown key or trailing
+/// field is skipped, so future extensions do not break the import.
 fn parse_zcash_accounts_cbor(data: &[u8]) -> Result<([u8; 96], bool, u32, String), Error> {
     let mut offset = 0;
 
-    if data.get(offset) != Some(&0xa2) {
-        return Err(Error::Other("expected CBOR map(2)".into()));
+    // optional CBOR tag 49201 (zcash-accounts) around the top-level map
+    if data.get(..3) == Some(&[0xd9, 0xc0, 0x31]) {
+        offset += 3;
     }
-    offset += 1;
 
-    // key 1: seed fingerprint (skip it)
-    if data.get(offset) != Some(&0x01) {
-        return Err(Error::Other("expected CBOR key 1".into()));
-    }
-    offset += 1;
-    // seed fingerprint: legacy exports used 16 bytes (CBOR 0x50), current
-    // zigner / Keystone exports use the 32-byte ZIP-32 fingerprint
-    // (CBOR 0x58 0x20). It is only skipped, so accept either length.
-    match data.get(offset) {
-        Some(&0x50) => offset += 1 + 16,
-        Some(&0x58) if data.get(offset + 1) == Some(&0x20) => offset += 2 + 32,
-        _ => {
-            return Err(Error::Other(
-                "expected bytes(16) or bytes(32) for seed fingerprint".into(),
-            ))
+    let top = cbor_read_len(data, &mut offset, 5)
+        .map_err(|_| Error::Other("expected CBOR map for zcash-accounts".into()))?;
+
+    let mut accounts: Option<(usize, usize)> = None;
+    for _ in 0..top {
+        let key = cbor_read_uint(data, &mut offset).ok();
+        match key {
+            // key 2: accounts array
+            Some(2) => {
+                let count = cbor_read_len(data, &mut offset, 4)
+                    .map_err(|_| Error::Other("expected CBOR array for accounts".into()))?;
+                accounts = Some((offset, count));
+                for _ in 0..count {
+                    cbor_skip(data, &mut offset)?;
+                }
+            }
+            // key 1: seed fingerprint, and any future top-level field
+            _ => cbor_skip(data, &mut offset)?,
         }
     }
-    if offset > data.len() {
-        return Err(Error::Other("CBOR truncated in seed fingerprint".into()));
+
+    let (mut offset, count) =
+        accounts.ok_or_else(|| Error::Other("zcash-accounts export has no accounts".into()))?;
+    if count == 0 {
+        return Err(Error::Other(
+            "zcash-accounts export has an empty accounts array".into(),
+        ));
     }
 
-    // key 2: accounts array
-    if data.get(offset) != Some(&0x02) {
-        return Err(Error::Other("expected CBOR key 2".into()));
+    // optional tag 49203 (zcash-unified-full-viewing-key) around the account
+    if data.get(offset..offset + 3) == Some(&[0xd9, 0xc0, 0x33]) {
+        offset += 3;
     }
-    offset += 1;
-    if data.get(offset) != Some(&0x81) {
-        return Err(Error::Other("expected CBOR array(1)".into()));
+
+    let entries = cbor_read_len(data, &mut offset, 5)
+        .map_err(|_| Error::Other("expected CBOR map for account".into()))?;
+
+    let mut ufvk_str: Option<String> = None;
+    let mut account = 0u32;
+    let mut label = String::new();
+    for _ in 0..entries {
+        let key = cbor_read_uint(data, &mut offset).ok();
+        match key {
+            Some(1) => ufvk_str = Some(cbor_read_text(data, &mut offset)?),
+            Some(2) => account = cbor_read_uint(data, &mut offset)?,
+            Some(3) => label = cbor_read_text(data, &mut offset)?,
+            // key 4 zid pubkey, key 5 bonsai pubkey, and any future field
+            _ => cbor_skip(data, &mut offset)?,
+        }
     }
-    offset += 1;
 
-    // tag 49203 = d9 c0 33
-    if data.get(offset..offset + 3) != Some(&[0xd9, 0xc0, 0x33]) {
-        return Err(Error::Other("expected CBOR tag 49203".into()));
-    }
-    offset += 3;
-
-    let map_size = match data.get(offset) {
-        Some(&0xa2) => 2,
-        Some(&0xa3) => 3,
-        // zigner adds key 4 (zid pubkey) on top of the optional name
-        Some(&0xa4) => 4,
-        _ => return Err(Error::Other("expected CBOR map for account".into())),
-    };
-    offset += 1;
-
-    // key 1: UFVK string
-    if data.get(offset) != Some(&0x01) {
-        return Err(Error::Other("expected CBOR key 1 (ufvk)".into()));
-    }
-    offset += 1;
-
-    let ufvk_str = cbor_read_text(data, &mut offset)?;
-
-    // key 2: account index
-    let account = if data.get(offset) == Some(&0x02) {
-        offset += 1;
-        cbor_read_uint(data, &mut offset)?
-    } else {
-        0
-    };
-
-    // key 3: label (optional)
-    let label = if map_size >= 3 && data.get(offset) == Some(&0x03) {
-        offset += 1;
-        cbor_read_text(data, &mut offset)?
-    } else {
-        String::new()
-    };
-
+    let ufvk_str =
+        ufvk_str.ok_or_else(|| Error::Other("zcash-accounts export has no UFVK".into()))?;
     let (fvk_bytes, mainnet) = decode_ufvk(&ufvk_str)?;
     Ok((fvk_bytes, mainnet, account, label))
+}
+
+/// read a CBOR head and return its major type and argument
+fn cbor_read_head(data: &[u8], offset: &mut usize) -> Result<(u8, u64), Error> {
+    let truncated = || Error::Other("CBOR truncated".into());
+    let header = *data.get(*offset).ok_or_else(truncated)?;
+    *offset += 1;
+    let major = header >> 5;
+    let additional = header & 0x1f;
+    let arg = match additional {
+        n @ 0..=23 => n as u64,
+        24 => {
+            let v = *data.get(*offset).ok_or_else(truncated)? as u64;
+            *offset += 1;
+            v
+        }
+        25 => {
+            let b = data.get(*offset..*offset + 2).ok_or_else(truncated)?;
+            *offset += 2;
+            u16::from_be_bytes([b[0], b[1]]) as u64
+        }
+        26 => {
+            let b = data.get(*offset..*offset + 4).ok_or_else(truncated)?;
+            *offset += 4;
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64
+        }
+        27 => {
+            let b = data.get(*offset..*offset + 8).ok_or_else(truncated)?;
+            *offset += 8;
+            u64::from_be_bytes(b.try_into().unwrap())
+        }
+        _ => {
+            return Err(Error::Other(
+                "CBOR: unsupported or indefinite length".into(),
+            ))
+        }
+    };
+    Ok((major, arg))
+}
+
+/// read a CBOR head of the expected major type and return its length/count
+fn cbor_read_len(data: &[u8], offset: &mut usize, major: u8) -> Result<usize, Error> {
+    let start = *offset;
+    let (m, arg) = cbor_read_head(data, offset)?;
+    if m != major {
+        *offset = start;
+        return Err(Error::Other(format!(
+            "expected CBOR major type {}, got {}",
+            major, m
+        )));
+    }
+    usize::try_from(arg).map_err(|_| Error::Other("CBOR length too large".into()))
+}
+
+/// skip one CBOR item of any type (definite lengths only)
+fn cbor_skip(data: &[u8], offset: &mut usize) -> Result<(), Error> {
+    let (major, arg) = cbor_read_head(data, offset)?;
+    let arg = usize::try_from(arg).map_err(|_| Error::Other("CBOR length too large".into()))?;
+    match major {
+        0 | 1 | 7 => Ok(()),
+        2 | 3 => {
+            if *offset + arg > data.len() {
+                return Err(Error::Other("CBOR truncated".into()));
+            }
+            *offset += arg;
+            Ok(())
+        }
+        4 => {
+            for _ in 0..arg {
+                cbor_skip(data, offset)?;
+            }
+            Ok(())
+        }
+        5 => {
+            for _ in 0..arg.saturating_mul(2) {
+                cbor_skip(data, offset)?;
+            }
+            Ok(())
+        }
+        6 => cbor_skip(data, offset),
+        _ => Err(Error::Other("CBOR: unsupported item".into())),
+    }
 }
 
 fn cbor_read_text(data: &[u8], offset: &mut usize) -> Result<String, Error> {
@@ -934,6 +1007,23 @@ mod tests {
         label: Option<&str>,
         zid: bool,
     ) -> Vec<u8> {
+        zcash_accounts_cbor_full(ufvk, fingerprint_len, account, label, zid, false, true)
+    }
+
+    /// Byte-for-byte mirror of zigner export_zcash_fvk (origin/master,
+    /// release 0.20.0, default features include bonsai-pq):
+    ///   a2 01 58 20 <32 fp> 02 81 d9 c0 33 aN
+    ///     01 <tstr ufvk> 02 <uint index> [03 <tstr name>]
+    ///     [04 58 20 <32 zid>] [05 58 28 <40 bonsai pk>]
+    fn zcash_accounts_cbor_full(
+        ufvk: &str,
+        fingerprint_len: usize,
+        account: u8,
+        label: Option<&str>,
+        zid: bool,
+        bonsai: bool,
+        tagged: bool,
+    ) -> Vec<u8> {
         let mut c = vec![0xa2, 0x01];
         if fingerprint_len == 16 {
             c.push(0x50);
@@ -941,9 +1031,12 @@ mod tests {
             c.push(0x58);
             c.push(fingerprint_len as u8);
         }
-        c.extend(std::iter::repeat(0xab).take(fingerprint_len));
-        c.extend_from_slice(&[0x02, 0x81, 0xd9, 0xc0, 0x33]);
-        let entries = 2 + label.is_some() as u8 + zid as u8;
+        c.extend(std::iter::repeat_n(0xab, fingerprint_len));
+        c.extend_from_slice(&[0x02, 0x81]);
+        if tagged {
+            c.extend_from_slice(&[0xd9, 0xc0, 0x33]);
+        }
+        let entries = 2 + label.is_some() as u8 + zid as u8 + bonsai as u8;
         c.push(0xa0 + entries);
         c.push(0x01);
         cbor_text(&mut c, ufvk);
@@ -954,13 +1047,17 @@ mod tests {
         }
         if zid {
             c.extend_from_slice(&[0x04, 0x58, 0x20]);
-            c.extend(std::iter::repeat(0xcd).take(32));
+            c.extend(std::iter::repeat_n(0xcd, 32));
+        }
+        if bonsai {
+            c.extend_from_slice(&[0x05, 0x58, 0x28]);
+            c.extend(std::iter::repeat_n(0xef, 40));
         }
         c
     }
 
     fn ur_of(cbor: &[u8]) -> String {
-        ur::ur::encode(cbor, &ur::ur::Type::Custom("zcash-accounts".into()))
+        ur::ur::encode(cbor, &ur::ur::Type::Custom("zcash-accounts"))
     }
 
     #[test]
@@ -1001,11 +1098,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_other_seed_fingerprint_lengths() {
-        let (ufvk, _) = test_ufvk(13);
+    fn skips_seed_fingerprint_of_any_length() {
+        // the fingerprint is never used, so its length must not block import
+        let (ufvk, fvk) = test_ufvk(13);
         let ur = ur_of(&zcash_accounts_cbor(&ufvk, 20, 0, None, false));
-        let err = parse_fvk_export(ur.as_bytes()).unwrap_err().to_string();
-        assert!(err.contains("seed fingerprint"), "{err}");
+        let (got, _, _, _) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
     }
 
     #[cfg(feature = "cli")]
@@ -1016,11 +1114,27 @@ mod tests {
     fn camera_decoded_ur_text_reaches_fvk_parser() {
         let (ufvk, fvk) = test_ufvk(17);
         let mut label = String::from("rotko-rental");
-        let mut ur = ur_of(&zcash_accounts_cbor(&ufvk, 32, 0, Some(&label), true));
+        let mut ur = ur_of(&zcash_accounts_cbor_full(
+            &ufvk,
+            32,
+            0,
+            Some(&label),
+            true,
+            true,
+            true,
+        ));
         // pad the label so the UR string is exactly 896 bytes
         while ur.len() < 896 {
             label.push('x');
-            ur = ur_of(&zcash_accounts_cbor(&ufvk, 32, 0, Some(&label), true));
+            ur = ur_of(&zcash_accounts_cbor_full(
+                &ufvk,
+                32,
+                0,
+                Some(&label),
+                true,
+                true,
+                true,
+            ));
         }
         assert_eq!(ur.len(), 896, "test fixture should hit the 896-byte shape");
         let scanned = format!("  {}\n", ur);
@@ -1029,5 +1143,133 @@ mod tests {
         let (got, _, _, got_label) = parse_fvk_export(&payload).unwrap();
         assert_eq!(got, fvk);
         assert_eq!(got_label, label);
+    }
+
+    #[test]
+    fn parses_zigner_0_20_export_with_name_zid_and_bonsai() {
+        // account map(5) = 0xa5: the layout that failed live with
+        // "expected CBOR map for account"
+        let (ufvk, fvk) = test_ufvk(19);
+        let cbor = zcash_accounts_cbor_full(&ufvk, 32, 2, Some("Main seed"), true, true, true);
+        // header is exactly what zigner writes
+        assert_eq!(&cbor[..4], &[0xa2, 0x01, 0x58, 0x20]);
+        let acct = cbor
+            .windows(4)
+            .position(|w| w == [0xd9, 0xc0, 0x33, 0xa5])
+            .expect("tag 49203 followed by map(5)");
+        assert!(acct > 0);
+        let ur = ur_of(&cbor);
+        let (got, mainnet, account, label) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert!(mainnet);
+        assert_eq!(account, 2);
+        assert_eq!(label, "Main seed");
+    }
+
+    #[test]
+    fn parses_zigner_0_20_export_without_name() {
+        // bonsai + zid, no name: map(4), key 3 absent
+        let (ufvk, fvk) = test_ufvk(23);
+        let ur = ur_of(&zcash_accounts_cbor_full(
+            &ufvk, 32, 0, None, true, true, true,
+        ));
+        let (got, _, _, label) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert_eq!(label, "");
+
+        // bonsai only
+        let ur = ur_of(&zcash_accounts_cbor_full(
+            &ufvk,
+            32,
+            0,
+            Some("b"),
+            false,
+            true,
+            true,
+        ));
+        let (got, _, _, label) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert_eq!(label, "b");
+    }
+
+    #[test]
+    fn parses_untagged_account_map_and_top_level_tag() {
+        let (ufvk, fvk) = test_ufvk(29);
+        // backward compat: account map without tag 49203
+        let ur = ur_of(&zcash_accounts_cbor_full(
+            &ufvk,
+            32,
+            1,
+            Some("untagged"),
+            true,
+            false,
+            false,
+        ));
+        let (got, _, account, label) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert_eq!(account, 1);
+        assert_eq!(label, "untagged");
+
+        // top-level tag 49201 (zcash-accounts) before the map
+        let mut cbor = vec![0xd9, 0xc0, 0x31];
+        cbor.extend(zcash_accounts_cbor_full(
+            &ufvk,
+            32,
+            0,
+            Some("tagged"),
+            true,
+            true,
+            true,
+        ));
+        let (got, _, _, label) = parse_fvk_export(ur_of(&cbor).as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert_eq!(label, "tagged");
+    }
+
+    #[test]
+    fn skips_unknown_future_account_fields() {
+        let (ufvk, fvk) = test_ufvk(31);
+        let mut cbor = zcash_accounts_cbor_full(&ufvk, 32, 4, Some("future"), true, true, true);
+        // bump account map 5 -> 7 and append key 6 (array) and key 7 (map)
+        let i = cbor
+            .windows(4)
+            .position(|w| w == [0xd9, 0xc0, 0x33, 0xa5])
+            .unwrap();
+        cbor[i + 3] = 0xa7;
+        cbor.extend_from_slice(&[0x06, 0x82, 0x01, 0x63, b'a', b'b', b'c']);
+        cbor.extend_from_slice(&[0x07, 0xa1, 0x01, 0x18, 0x2a]);
+        let (got, _, account, label) = parse_fvk_export(ur_of(&cbor).as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert_eq!(account, 4);
+        assert_eq!(label, "future");
+    }
+
+    #[test]
+    fn parses_ufvk_with_transparent_and_orchard_components() {
+        use zcash_address::unified::{self, Encoding};
+        let (_, fvk) = test_ufvk(37);
+        let mut p2pkh = [0u8; 65];
+        p2pkh[32..].copy_from_slice(&[2u8; 33]);
+        let ufvk = unified::Ufvk::try_from_items(
+            unified::Revision::R0,
+            vec![
+                unified::Uitem::Data(unified::Fvk::Orchard(fvk)),
+                unified::Uitem::Data(unified::Fvk::P2pkh(p2pkh)),
+            ],
+        )
+        .unwrap()
+        .encode(&zcash_protocol::consensus::NetworkType::Main);
+        let ur = ur_of(&zcash_accounts_cbor_full(
+            &ufvk,
+            32,
+            0,
+            Some("zt"),
+            true,
+            true,
+            true,
+        ));
+        let (got, mainnet, _, _) = parse_fvk_export(ur.as_bytes()).unwrap();
+        assert_eq!(got, fvk);
+        assert!(mainnet);
     }
 }
