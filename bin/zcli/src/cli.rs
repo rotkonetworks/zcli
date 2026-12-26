@@ -190,6 +190,14 @@ pub enum ViewAction {
         #[arg(short = 't', long)]
         transparent: bool,
 
+        /// show NU8 Bonsai post-quantum transparent address (tu1.../tutest1...)
+        #[arg(short = 'p', long)]
+        pq: bool,
+
+        /// PQ Bonsai account index (m/1009'/2'/N')
+        #[arg(long, default_value_t = 0)]
+        account: u32,
+
         /// print only the address string (no QR), for scripting/piping
         #[arg(short = 'e', long = "ephemeral")]
         ephemeral: bool,
@@ -212,8 +220,16 @@ pub enum TxAction {
         /// amount in ZEC (e.g. 0.001)
         amount: String,
 
-        /// recipient: t1.../u1...
+        /// recipient: t1.../u1.../tu1.../tutest1...
         recipient: String,
+
+        /// spend from NU8 Bonsai PQ transparent UTXOs instead of shielded Ironwood
+        #[arg(long)]
+        from_pq: bool,
+
+        /// PQ Bonsai account index (m/1009'/2'/N') used with --from-pq
+        #[arg(long, default_value_t = 0)]
+        account: u32,
 
         /// memo text (shielded only)
         #[arg(long)]
@@ -249,9 +265,18 @@ Shield {
 /// transparent address index to shield from, m/44'/133'/0'/0/N
 #[arg(long, default_value_t = 0)]
 source: u32,
+/// shield NU8 Bonsai PQ transparent UTXOs (tu1.../tutest1...) instead of legacy t1...
+#[arg(long)]
+pq: bool,
+/// PQ Bonsai account index (m/1009'/2'/N') used with --pq
+#[arg(long, default_value_t = 0)]
+account: u32,
 /// fee override in zatoshis (auto-computed if omitted)
 #[arg(long)]
 fee: Option<u64>,
+/// build and sign the transaction but do NOT broadcast it
+#[arg(long)]
+dry_run: bool,
 },
 
     /// NU6.3 turnstile: migrate orchard notes to your own ironwood address

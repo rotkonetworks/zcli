@@ -318,7 +318,9 @@ impl Inner {
 }
 
 fn valid_address(addr: &str, mainnet: bool) -> bool {
-    addr.len() <= 512 && zafu_wasm::parse_ironwood_recipient(addr, mainnet).is_ok()
+    addr.len() <= 512
+        && (zafu_wasm::parse_ironwood_recipient(addr, mainnet).is_ok()
+            || zafu_wasm::pq_transparent::parse_pq_recipient(addr, mainnet).is_ok())
 }
 
 // ── HTTP ──

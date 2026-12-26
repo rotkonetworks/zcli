@@ -49,9 +49,13 @@ async fn run(cli: &Cli) -> Result<(), Error> {
                 ViewAction::Balance => cmd_balance(cli, mainnet).await,
                 ViewAction::Address {
                     transparent,
+                    pq,
+                    account,
                     ephemeral,
                 } => {
-                    if *transparent {
+                    if *pq {
+                        cmd_pq_address(cli, mainnet, *account, *ephemeral)
+                    } else if *transparent {
                         cmd_address(cli, mainnet, false, true)
                     } else {
                         cmd_receive(cli, mainnet, *ephemeral)
@@ -74,12 +78,41 @@ async fn run(cli: &Cli) -> Result<(), Error> {
             TxAction::Send {
                 amount,
                 recipient,
+                from_pq,
+                account,
                 memo,
                 airgap,
                 dry_run,
                 fee,
             } => {
-                if cli.watch {
+                if *from_pq {
+                    if cli.watch {
+                        return Err(Error::Other(
+                            "watch-only wallet: PQ transparent spends require the spending key"
+                                .into(),
+                        ));
+                    }
+                    if *airgap {
+                        return Err(Error::Other(
+                            "--airgap is supported for Ironwood→PQ sends; drop --from-pq to build a PCZT v3"
+                                .into(),
+                        ));
+                    }
+                    let seed = load_seed(cli)?;
+                    ops::send::send_from_pq(
+                        &seed,
+                        *account,
+                        amount,
+                        recipient,
+                        memo.as_deref(),
+                        &cli.endpoint,
+                        *dry_run,
+                        *fee,
+                        mainnet,
+                        cli.json,
+                    )
+                    .await
+                } else if cli.watch {
                     let fvk = load_fvk(cli, mainnet)?;
                     ops::airgap::send_airgap_with_fvk(
                         &fvk,
@@ -119,14 +152,34 @@ async fn run(cli: &Cli) -> Result<(), Error> {
                     .await
                 }
             }
-            TxAction::Shield { source, fee } => {
+            TxAction::Shield {
+                source,
+                pq,
+                account,
+                fee,
+                dry_run,
+            } => {
                 if cli.watch {
                     return Err(Error::Other(
                         "watch-only wallet: shielding requires spending key".into(),
                     ));
                 }
                 let seed = load_seed(cli)?;
-                ops::shield::shield(&seed, &cli.endpoint, *source, *fee, mainnet, cli.json).await
+                if *pq {
+                    ops::shield::shield_pq(
+                        &seed,
+                        &cli.endpoint,
+                        *account,
+                        *fee,
+                        *dry_run,
+                        mainnet,
+                        cli.json,
+                    )
+                    .await
+                } else {
+                    ops::shield::shield(&seed, &cli.endpoint, *source, *fee, mainnet, cli.json)
+                        .await
+                }
             }
             TxAction::Migrate {
                 dry_run,
@@ -423,6 +476,69 @@ fn cmd_receive(cli: &Cli, mainnet: bool, ephemeral: bool) -> Result<(), Error> {
     Ok(())
 }
 
+fn cmd_pq_address(
+    cli: &Cli,
+    mainnet: bool,
+    account: u32,
+    ephemeral: bool,
+) -> Result<(), Error> {
+    if cli.watch {
+        return Err(Error::Other(
+            "watch-only wallet: PQ Bonsai address derivation requires the spending seed".into(),
+        ));
+    }
+    let seed = load_seed(cli)?;
+    let info = zafu_wasm::pq_transparent::derive_bonsai_address_core(
+        seed.as_bytes(),
+        account,
+        mainnet,
+    )
+    .map_err(Error::Address)?;
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "pq_transparent": info.address,
+                "public_key_hex": info.public_key_hex,
+                "commitment_hex": info.commitment_hex,
+                "account": account,
+            })
+        );
+        return Ok(());
+    }
+    if ephemeral {
+        println!("{}", info.address);
+        return Ok(());
+    }
+    use qrcode::QrCode;
+    let code = QrCode::new(info.address.as_bytes())
+        .map_err(|e| Error::Other(format!("qr encode: {}", e)))?;
+    let width = code.width();
+    let modules = code.into_colors();
+    let dark = |r: usize, c: usize| -> bool {
+        r < width && c < width && modules[r * width + c] == qrcode::Color::Dark
+    };
+    let quiet = 1;
+    let total = width + quiet * 2;
+    for row in (0..total).step_by(2) {
+        for col in 0..total {
+            let r0 = row.wrapping_sub(quiet);
+            let c0 = col.wrapping_sub(quiet);
+            let r1 = r0.wrapping_add(1);
+            match (dark(r0, c0), dark(r1, c0)) {
+                (true, true) => print!("\u{2588}"),
+                (true, false) => print!("\u{2580}"),
+                (false, true) => print!("\u{2584}"),
+                (false, false) => print!(" "),
+            }
+        }
+        println!();
+    }
+    println!();
+    println!("{}", info.address);
+    Ok(())
+}
+
 async fn cmd_balance(cli: &Cli, mainnet: bool) -> Result<(), Error> {
     let bal = if cli.watch {
         // watch-only: shielded balance only (from local wallet db)
@@ -435,6 +551,7 @@ async fn cmd_balance(cli: &Cli, mainnet: bool) -> Result<(), Error> {
             .sum();
         ops::balance::Balance {
             transparent: 0,
+            pq_transparent: 0,
             shielded,
             total: shielded,
             ironwood,
@@ -449,10 +566,12 @@ async fn cmd_balance(cli: &Cli, mainnet: bool) -> Result<(), Error> {
             "{}",
             serde_json::json!({
                 "transparent": bal.transparent,
+                "pq_transparent": bal.pq_transparent,
                 "shielded": bal.shielded,
                 "total": bal.total,
                 "ironwood": bal.ironwood,
                 "transparent_zec": format!("{:.8}", bal.transparent as f64 / 1e8),
+                "pq_transparent_zec": format!("{:.8}", bal.pq_transparent as f64 / 1e8),
                 "shielded_zec": format!("{:.8}", bal.shielded as f64 / 1e8),
                 "total_zec": format!("{:.8}", bal.total as f64 / 1e8),
                 "ironwood_zec": format!("{:.8}", bal.ironwood as f64 / 1e8),
@@ -460,17 +579,18 @@ async fn cmd_balance(cli: &Cli, mainnet: bool) -> Result<(), Error> {
         );
     } else {
         let t = bal.transparent as f64 / 1e8;
+        let pq = bal.pq_transparent as f64 / 1e8;
         let s = bal.shielded as f64 / 1e8;
         let total = bal.total as f64 / 1e8;
-        println!("transparent: {:.8} ZEC", t);
-        println!("shielded:    {:.8} ZEC", s);
-        if bal.ironwood > 0 {
-            println!(
-                "  of which ironwood (not yet spendable): {:.8} ZEC",
-                bal.ironwood as f64 / 1e8
-            );
+        println!("transparent:    {:.8} ZEC", t);
+        if bal.pq_transparent > 0 {
+            println!("pq_transparent: {:.8} ZEC", pq);
         }
-        println!("total:       {:.8} ZEC", total);
+        println!("shielded:       {:.8} ZEC", s);
+        if bal.ironwood > 0 {
+            println!("  of which ironwood: {:.8} ZEC", bal.ironwood as f64 / 1e8);
+        }
+        println!("total:          {:.8} ZEC", total);
     }
 
     Ok(())

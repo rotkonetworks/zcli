@@ -61,6 +61,201 @@ pub async fn send(
     .await
 }
 
+/// Convert a `ZidecarClient` UTXO (whose `txid` is already reversed to internal
+/// little-endian `OutPoint` byte order by `client.rs::native_utxo_txid`) into a
+/// `PqTransparentUtxo` whose `txid` field is display big-endian hex, as expected by
+/// `zafu_wasm::pq_transparent`.
+pub(crate) fn client_utxo_to_pq_utxo(
+    u: &crate::client::Utxo,
+    pq_addr: &str,
+) -> zafu_wasm::pq_transparent::PqTransparentUtxo {
+    let mut display_be = u.txid;
+    display_be.reverse();
+    zafu_wasm::pq_transparent::PqTransparentUtxo {
+        txid: hex::encode(display_be),
+        vout: u.output_index,
+        value: u.value_zat,
+        address: Some(pq_addr.to_string()),
+    }
+}
+
+/// Spend NU8 Bonsai PQ transparent UTXOs directly to another PQ transparent address
+/// (`tu1...` / `tutest1...`). Zero Halo 2 proving — fast v7 PQ→PQ transfer.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_from_pq(
+    seed: &WalletSeed,
+    account: u32,
+    amount_str: &str,
+    recipient: &str,
+    memo: Option<&str>,
+    endpoint: &str,
+    dry_run: bool,
+    fee_override: Option<u64>,
+    mainnet: bool,
+    json: bool,
+) -> Result<(), Error> {
+    use crate::client::ZidecarClient;
+    use crate::wallet::{SentTx, Wallet};
+    use zcash_protocol::consensus::{MainNetwork, TestNetwork};
+
+    if memo.is_some_and(|m| !m.is_empty()) {
+        return Err(Error::Transaction(
+            "a memo cannot be attached to a PQ transparent transfer. Drop --memo.".into(),
+        ));
+    }
+    zafu_wasm::pq_transparent::parse_pq_recipient(recipient, mainnet).map_err(Error::Address)?;
+    let amount_zat = parse_amount(amount_str)?;
+    if amount_zat == 0 {
+        return Err(Error::Transaction("amount must be > 0".into()));
+    }
+
+    let own = zafu_wasm::pq_transparent::derive_bonsai_address_core(
+        seed.as_bytes(),
+        account,
+        mainnet,
+    )
+    .map_err(Error::Address)?;
+
+    let client = ZidecarClient::connect(endpoint).await?;
+    let branch_id = client.resolve_branch_id().await?;
+    if branch_id != zafu_wasm::node_params::NU8_BRANCH_ID {
+        return Err(Error::Transaction(format!(
+            "refusing to build a PQ→PQ send: the node reports consensus branch id {:#010x}, \
+             but v7 PQ transparent spends require NU8 ({:#010x}).",
+            branch_id,
+            zafu_wasm::node_params::NU8_BRANCH_ID
+        )));
+    }
+    let (tip, _) = client.get_tip().await?;
+    let mut utxos = client.get_address_utxos(vec![own.address.clone()]).await?;
+    if utxos.is_empty() {
+        return Err(Error::Transaction(format!(
+            "no PQ transparent UTXOs found for {}",
+            own.address
+        )));
+    }
+    // Largest-first selection to minimize expensive Bonsai signatures (~7.8 KiB each).
+    utxos.sort_by(|a, b| b.value_zat.cmp(&a.value_zat));
+    let mut selected = Vec::new();
+    let mut total_in = 0u64;
+    for u in utxos {
+        total_in = total_in.saturating_add(u.value_zat);
+        selected.push(u);
+        let est_fee = fee_override.unwrap_or_else(|| {
+            zafu_wasm::pq_transparent::zip317_pq_to_pq_fee(selected.len(), true)
+        });
+        let sweep_fee = fee_override.unwrap_or_else(|| {
+            zafu_wasm::pq_transparent::zip317_pq_to_pq_fee(selected.len(), false)
+        });
+        if total_in >= amount_zat.saturating_add(est_fee)
+            || total_in == amount_zat.saturating_add(sweep_fee)
+        {
+            break;
+        }
+    }
+
+    let pq_utxos: Vec<_> = selected
+        .iter()
+        .map(|u| client_utxo_to_pq_utxo(u, &own.address))
+        .collect();
+
+    let built = if mainnet {
+        zafu_wasm::pq_transparent::build_pq_to_pq_tx_core(
+            MainNetwork,
+            seed.as_bytes(),
+            account,
+            &pq_utxos,
+            recipient,
+            amount_zat,
+            fee_override,
+            tip,
+            branch_id,
+        )
+    } else {
+        zafu_wasm::pq_transparent::build_pq_to_pq_tx_core(
+            TestNetwork,
+            seed.as_bytes(),
+            account,
+            &pq_utxos,
+            recipient,
+            amount_zat,
+            fee_override,
+            tip,
+            branch_id,
+        )
+    }
+    .map_err(Error::Transaction)?;
+
+    if dry_run {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "dry_run": true,
+                    "type": "pq→pq",
+                    "txid": built.txid,
+                    "amount_zat": built.output_zat,
+                    "fee_zat": built.fee_zat,
+                    "input_count": built.input_count,
+                    "tx_hex": built.tx_hex,
+                })
+            );
+        } else {
+            println!("dry run — v7 PQ→PQ transaction built and signed, NOT broadcast");
+            println!("  txid:      {}", built.txid);
+            println!("  amount:    {} zat ({:.8} ZEC)", built.output_zat, built.output_zat as f64 / 1e8);
+            println!("  fee:       {} zat ({:.8} ZEC)", built.fee_zat, built.fee_zat as f64 / 1e8);
+            println!("  inputs:    {} PQ UTXO(s)", built.input_count);
+            println!("  recipient: {}", recipient);
+        }
+        return Ok(());
+    }
+
+    let raw = hex::decode(&built.tx_hex)
+        .map_err(|e| Error::Transaction(format!("bad tx_hex: {e}")))?;
+    let result = client.send_transaction(raw).await?;
+    if result.is_success() {
+        let wallet = Wallet::open(&Wallet::default_path())?;
+        let _ = wallet.insert_sent_tx(&SentTx {
+            txid: result.txid.clone(),
+            amount: built.output_zat,
+            fee: built.fee_zat,
+            recipient: recipient.to_string(),
+            tx_type: "pq→pq".into(),
+            block_height: 0,
+            memo: None,
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "txid": result.txid,
+                "amount_zat": built.output_zat,
+                "fee_zat": built.fee_zat,
+                "input_count": built.input_count,
+                "type": "pq→pq",
+                "success": result.is_success(),
+                "error_code": result.error_code,
+                "error_message": result.error_message,
+            })
+        );
+    } else if result.is_success() {
+        println!("txid: {}", result.txid);
+    }
+    if !result.is_success() {
+        return Err(Error::Transaction(format!(
+            "broadcast rejected ({}): {}",
+            result.error_code, result.error_message
+        )));
+    }
+    Ok(())
+}
+
 /// select notes covering target amount (largest first)
 pub(crate) fn select_notes(
     notes: &[crate::wallet::WalletNote],
@@ -203,5 +398,28 @@ mod tests {
         let note: crate::wallet::WalletNote = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(note.pool, crate::wallet::Pool::Orchard);
         assert!(select_notes(&[note], 100).is_ok());
+    }
+
+    #[test]
+    fn client_utxo_to_pq_utxo_reverses_internal_le_back_to_display_be() {
+        let mut internal_le = [0u8; 32];
+        for (i, b) in internal_le.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let u = crate::client::Utxo {
+            address: "tutest1example".into(),
+            txid: internal_le,
+            output_index: 3,
+            script: vec![],
+            value_zat: 500_000,
+            height: 4_750_000,
+        };
+        let pq = client_utxo_to_pq_utxo(&u, "tutest1example");
+        let mut roundtrip = hex::decode(&pq.txid).unwrap();
+        roundtrip.reverse();
+        assert_eq!(roundtrip.as_slice(), &internal_le);
+        assert_eq!(pq.vout, 3);
+        assert_eq!(pq.value, 500_000);
+        assert_eq!(pq.address.as_deref(), Some("tutest1example"));
     }
 }

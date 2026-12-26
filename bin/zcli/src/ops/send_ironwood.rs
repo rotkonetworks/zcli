@@ -160,25 +160,37 @@ pub async fn send_ironwood_excluding(
 ) -> Result<Option<SendOutcome>, Error> {
     // Parse BEFORE note selection and witness building: a bad address must not
     // cost the user a chain replay to discover.
-    let parsed = zafu_wasm::parse_ironwood_recipient(recipient, mainnet).map_err(Error::Address)?;
+    let is_pq_recipient = zafu_wasm::pq_transparent::parse_pq_recipient(recipient, mainnet).is_ok();
+    let parsed_non_pq = if is_pq_recipient {
+        None
+    } else {
+        Some(zafu_wasm::parse_ironwood_recipient(recipient, mainnet).map_err(Error::Address)?)
+    };
 
-    // A memo has nowhere to live on a transparent output. Dropping it silently
-    // would let the user believe a payment reference was delivered when it was
-    // not, so refuse instead. (The shared builder also refuses; this is the
-    // early, named version.)
-    let transparent = matches!(parsed, IronwoodRecipient::Transparent(_));
+    // A memo has nowhere to live on a transparent or PQ transparent output.
+    // Dropping it silently would let the user believe a payment reference was
+    // delivered when it was not, so refuse instead.
+    let transparent = is_pq_recipient
+        || matches!(parsed_non_pq, Some(IronwoodRecipient::Transparent(_)));
     if transparent && memo.is_some_and(|m| !m.is_empty()) {
         return Err(Error::Transaction(
-            "a memo cannot be attached to a transparent recipient: transparent \
-             outputs have no memo field. Drop --memo, or send to a shielded \
+            "a memo cannot be attached to a transparent or PQ transparent recipient: \
+             those outputs have no memo field. Drop --memo, or send to a shielded \
              (u1…) address."
                 .into(),
         ));
     }
 
-    // ZIP-317 counts a shielded and a transparent output differently, so the
-    // recipient type feeds the fee arithmetic.
+    // ZIP-317 counts a shielded, legacy transparent, and PQ transparent output
+    // differently, so the recipient type feeds the fee arithmetic.
     let (n_z_outputs, n_t_outputs) = if transparent { (0, 1) } else { (1, 0) };
+    let est_fee_fn = |n_spends: usize, has_change: bool| -> u64 {
+        if is_pq_recipient {
+            zafu_wasm::pq_transparent::zip317_ironwood_to_pq_fee(n_spends, has_change)
+        } else {
+            compute_fee(n_spends, n_z_outputs, n_t_outputs, has_change)
+        }
+    };
 
     let (selected, cached_frontier, sync_height) = {
         let wallet = Wallet::open(&Wallet::default_path())?;
@@ -190,21 +202,20 @@ pub async fn send_ironwood_excluding(
         let frontier = wallet.tree_frontier(Pool::Ironwood).ok().flatten();
         let sh = wallet.sync_height().unwrap_or(0);
 
-        // Fee depends on the note count and the note count depends on the fee.
-        // Same fixpoint the orchard send path uses: price one spend, select
-        // against that, then re-price against what was actually selected. A
-        // pinned fee is the fee: select against it, or a whole-balance sweep
-        // (amount = balance - fee) would come up short by the estimate's slack.
-        let est_fee =
-            fee_override.unwrap_or_else(|| compute_fee(1, n_z_outputs, n_t_outputs, true));
+        let est_fee = fee_override.unwrap_or_else(|| est_fee_fn(1, true));
         let selected = select_ironwood_notes(&notes, amount + est_fee)?;
         (selected, frontier, sh)
     }; // drop the wallet handle before the (slow) build re-opens it
 
     let total_in: u64 = selected.iter().map(|n| n.value).sum();
-    let has_change = total_in > amount + compute_fee(selected.len(), n_z_outputs, n_t_outputs, true);
-    let fee = fee_override
-        .unwrap_or_else(|| compute_fee(selected.len(), n_z_outputs, n_t_outputs, has_change));
+    let has_change = total_in > amount + est_fee_fn(selected.len(), true);
+    let min_fee = est_fee_fn(selected.len(), has_change);
+    let fee = fee_override.unwrap_or(min_fee);
+    if is_pq_recipient && fee < min_fee {
+        return Err(Error::Transaction(format!(
+            "fee override {fee} zat is below ZIP-317 Ironwood->PQ minimum {min_fee} zat"
+        )));
+    }
     if total_in < amount + fee {
         return Err(Error::InsufficientFunds {
             have: total_in,
@@ -215,12 +226,20 @@ pub async fn send_ironwood_excluding(
 
     if !json {
         let preview = recipient.chars().take(20).collect::<String>();
+        let kind = if is_pq_recipient {
+            "ironwood→pq"
+        } else if transparent {
+            "ironwood→t"
+        } else {
+            "ironwood"
+        };
         eprintln!(
-            "spending {:.8} ZEC → {}... ({} ironwood note(s), fee {:.8} ZEC, \
+            "spending {:.8} ZEC → {}... ({} {} note(s), fee {:.8} ZEC, \
              change {:.8} ZEC)",
             amount as f64 / 1e8,
             preview,
             selected.len(),
+            kind,
             fee as f64 / 1e8,
             change as f64 / 1e8,
         );
@@ -230,10 +249,17 @@ pub async fn send_ironwood_excluding(
     let (tip, _) = client.get_tip().await?;
 
     // FAIL CLOSED on the branch id BEFORE spending minutes on Halo 2 proving.
-    // The shared builder re-checks this, but an ironwood spend is only a valid
-    // shape once NU6.3 is actually active, so refuse early and by name.
     let branch_id = client.resolve_branch_id().await?;
-    if !zafu_wasm::ironwood_active(branch_id) {
+    if is_pq_recipient {
+        if branch_id != zafu_wasm::node_params::NU8_BRANCH_ID {
+            return Err(Error::Transaction(format!(
+                "refusing to build an Ironwood→PQ send: the node reports consensus \
+                 branch id {:#010x}, but v7 PQ transparent outputs require NU8 ({:#010x}).",
+                branch_id,
+                zafu_wasm::node_params::NU8_BRANCH_ID
+            )));
+        }
+    } else if !zafu_wasm::ironwood_active(branch_id) {
         return Err(Error::Transaction(format!(
             "refusing to build an ironwood send: the node reports consensus branch \
              id {:#010x}, but an ironwood spend is a V6 transaction, valid from \
@@ -306,7 +332,7 @@ pub async fn send_ironwood_excluding(
     }
 
     let (amount, fee) = (built.amount, built.fee);
-    let txid = broadcast(&client, built, transparent, json).await?;
+    let txid = broadcast(&client, built, transparent, is_pq_recipient, json).await?;
     Ok(Some(SendOutcome {
         txid,
         spent_nullifiers: selected.iter().map(|n| n.nullifier).collect(),
@@ -346,6 +372,39 @@ fn build_signed_send(
     .map_err(|_| Error::Transaction("failed to derive spending key".into()))?;
     let fvk = orchard::keys::FullViewingKey::from(&sk);
     let ask = orchard::keys::SpendAuthorizingKey::from(&sk);
+
+    if zafu_wasm::pq_transparent::parse_pq_recipient(recipient, mainnet).is_ok() {
+        let res = if mainnet {
+            zafu_wasm::pq_transparent::build_ironwood_to_pq_tx_with_key_core(
+                MainNetwork,
+                &fvk,
+                &ask,
+                prepared,
+                recipient,
+                amount,
+                Some(fee),
+                anchor,
+                target_height,
+                branch_id,
+            )
+        } else {
+            zafu_wasm::pq_transparent::build_ironwood_to_pq_tx_with_key_core(
+                TestNetwork,
+                &fvk,
+                &ask,
+                prepared,
+                recipient,
+                amount,
+                Some(fee),
+                anchor,
+                target_height,
+                branch_id,
+            )
+        };
+        return res
+            .and_then(|r| hex::decode(&r.tx_hex).map_err(|e| format!("bad tx_hex: {e}")))
+            .map_err(Error::Transaction);
+    }
 
     let parsed = zafu_wasm::parse_ironwood_recipient(recipient, mainnet).map_err(Error::Address)?;
 
@@ -435,18 +494,26 @@ async fn broadcast(
     client: &ZidecarClient,
     built: BuiltSend,
     transparent: bool,
+    is_pq: bool,
     json: bool,
 ) -> Result<String, Error> {
     let result = client.send_transaction(built.tx_bytes).await?;
 
     if result.is_success() {
         let wallet = Wallet::open(&Wallet::default_path())?;
+        let tx_type = if is_pq {
+            "z→pq"
+        } else if transparent {
+            "z→t"
+        } else {
+            "z→z"
+        };
         let _ = wallet.insert_sent_tx(&SentTx {
             txid: result.txid.clone(),
             amount: built.amount,
             fee: built.fee,
             recipient: built.recipient.clone(),
-            tx_type: if transparent { "z→t" } else { "z→z" }.into(),
+            tx_type: tx_type.into(),
             block_height: 0,
             memo: None,
             timestamp: std::time::SystemTime::now()
@@ -547,5 +614,13 @@ mod tests {
     fn transparent_recipient_costs_one_more_action() {
         assert_eq!(compute_fee(1, 0, 1, true), 15_000);
         assert!(compute_fee(1, 0, 1, true) > compute_fee(1, 1, 0, true));
+    }
+
+    #[test]
+    fn ironwood_to_pq_fee_prices_42_byte_pq_output_as_two_actions() {
+        // 2 Ironwood actions + ceil(42/34) = 2 transparent output actions = 4 * 5000 = 20_000 zat.
+        assert_eq!(zafu_wasm::pq_transparent::zip317_ironwood_to_pq_fee(1, true), 20_000);
+        assert_eq!(zafu_wasm::pq_transparent::zip317_ironwood_to_pq_fee(2, true), 20_000);
+        assert_eq!(zafu_wasm::pq_transparent::zip317_ironwood_to_pq_fee(3, true), 25_000);
     }
 }

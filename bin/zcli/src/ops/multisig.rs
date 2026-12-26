@@ -9,15 +9,22 @@ use frost_spend::orchestrate;
 // re-export result types
 pub use orchestrate::{DealerResult, Dkg1Result, Dkg2Result, Dkg3Result};
 
+const FROST_DEPRECATION_WARNING: &str =
+    "warning: FROST multisig is deprecated due to post-quantum / Ironwood upgrade risk. \
+     Prefer NU8 Bonsai PQ transparent (tu1.../tutest1...) cold storage. \
+     Existing FROST wallets remain supported for signing and migrating funds out.";
+
 // ── dealer ──
 
 pub fn dealer_keygen(min_signers: u16, max_signers: u16) -> Result<DealerResult, Error> {
+    eprintln!("{FROST_DEPRECATION_WARNING}");
     orchestrate::dealer_keygen(min_signers, max_signers).map_err(|e| Error::Other(e.to_string()))
 }
 
 // ── DKG ──
 
 pub fn dkg_part1(max_signers: u16, min_signers: u16) -> Result<Dkg1Result, Error> {
+    eprintln!("{FROST_DEPRECATION_WARNING}");
     orchestrate::dkg_part1(max_signers, min_signers).map_err(|e| Error::Other(e.to_string()))
 }
 

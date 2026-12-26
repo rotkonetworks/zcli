@@ -258,6 +258,21 @@ pub fn derive_bonsai_address(
     serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
 }
 
+/// Parse and validate a ZIP-316 Rev 2 PQ transparent address (`tu1...` on mainnet,
+/// `tutest1...` on testnet). Rejects wrong-network, legacy transparent, and unified shielded addresses.
+pub fn parse_pq_recipient(recipient: &str, mainnet: bool) -> Result<PqReceiver, String> {
+    let network = if mainnet {
+        NetworkType::Main
+    } else {
+        NetworkType::Test
+    };
+    let parsed = pq_lookup::parse(recipient.trim(), network)
+        .map_err(|e| format!("invalid PQ transparent address: {e}"))?;
+    ParameterSet::from_address_scheme(parsed.scheme())
+        .ok_or_else(|| "unsupported PQ transparent address scheme".to_string())?;
+    Ok(PqReceiver::new(parsed.scheme(), *parsed.commitment()))
+}
+
 /// ZIP-317 rev 3 conventional fee for shielding `n_pq_inputs` single-key Bonsai
 /// PQ UTXOs into a padded 2-action Ironwood shielded output.
 pub fn zip317_pq_shielding_fee(n_pq_inputs: usize) -> u64 {
@@ -281,10 +296,69 @@ pub fn zip317_pq_shielding_fee(n_pq_inputs: usize) -> u64 {
     .into_u64()
 }
 
+/// ZIP-317 rev 3 conventional fee for sending from `n_ironwood_spends` Ironwood notes
+/// to a single PQ transparent output (with optional Ironwood change output).
+pub fn zip317_ironwood_to_pq_fee(n_ironwood_spends: usize, has_change: bool) -> u64 {
+    let rule = zip317::FeeRule::standard();
+    let nu8_height = MainNetwork
+        .activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu8)
+        .unwrap_or(BlockHeight::from(3_685_000));
+    let ironwood_actions = n_ironwood_spends.max(usize::from(has_change)).max(2);
+    rule.fee_required_with_pq(
+        &MainNetwork,
+        nu8_height,
+        [],
+        [],
+        [PqTxOut::SERIALIZED_SIZE],
+        0,
+        0,
+        0,
+        ironwood_actions,
+    )
+    .expect("ZIP-317 Ironwood->PQ fee fits Zatoshis")
+    .into_u64()
+}
+
+/// ZIP-317 rev 3 conventional fee for spending `n_pq_inputs` single-key Bonsai PQ
+/// UTXOs to one PQ output (plus optional PQ change output), zero shielded actions.
+pub fn zip317_pq_to_pq_fee(n_pq_inputs: usize, has_change: bool) -> u64 {
+    let input_size = zcash_primitives::transaction::pq::pq_input_size(BONSAI_UNLOCK_SCRIPT_LEN);
+    let rule = zip317::FeeRule::standard();
+    let nu8_height = MainNetwork
+        .activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu8)
+        .unwrap_or(BlockHeight::from(3_685_000));
+    let n_outputs = 1 + usize::from(has_change);
+    rule.fee_required_with_pq(
+        &MainNetwork,
+        nu8_height,
+        [],
+        core::iter::repeat_n(input_size, n_pq_inputs),
+        core::iter::repeat_n(PqTxOut::SERIALIZED_SIZE, n_outputs),
+        0,
+        0,
+        0,
+        0,
+    )
+    .expect("ZIP-317 PQ->PQ fee fits Zatoshis")
+    .into_u64()
+}
+
 /// JS-facing ZIP-317 rev 3 fee (in zatoshi) for shielding `n_pq_inputs` Bonsai PQ UTXOs.
 #[wasm_bindgen]
 pub fn zip317_pq_shielding_fee_zat(n_pq_inputs: u32) -> u64 {
     zip317_pq_shielding_fee(n_pq_inputs as usize)
+}
+
+/// JS-facing ZIP-317 rev 3 fee (in zatoshi) for PQ->PQ transparent spends.
+#[wasm_bindgen]
+pub fn zip317_pq_to_pq_fee_zat(n_pq_inputs: u32, has_change: bool) -> u64 {
+    zip317_pq_to_pq_fee(n_pq_inputs as usize, has_change)
+}
+
+/// JS-facing ZIP-317 rev 3 fee (in zatoshi) for Ironwood->PQ transparent sends.
+#[wasm_bindgen]
+pub fn zip317_ironwood_to_pq_fee_zat(n_ironwood_spends: u32, has_change: bool) -> u64 {
+    zip317_ironwood_to_pq_fee(n_ironwood_spends as usize, has_change)
 }
 
 /// UTXO entry for a PQ transparent input.
@@ -343,6 +417,34 @@ pub fn build_pq_shielding_tx_core<P: Parameters>(
     expected_branch_id: u32,
     memo: MemoBytes,
 ) -> Result<PqTxResult, String> {
+    build_pq_shielding_tx_with_fee_core(
+        base_params,
+        bip39_seed,
+        account_index,
+        utxos,
+        recipient,
+        None,
+        target_height,
+        expected_branch_id,
+        memo,
+    )
+}
+
+/// Build and sign a v7 NU8 shielding transaction spending Bonsai PQ transparent
+/// UTXOs into a shielded Ironwood address, with optional fee override floored at
+/// the ZIP-317 rev 3 conventional fee.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pq_shielding_tx_with_fee_core<P: Parameters>(
+    base_params: P,
+    bip39_seed: &[u8],
+    account_index: u32,
+    utxos: &[PqTransparentUtxo],
+    recipient: orchard::Address,
+    fee_override: Option<u64>,
+    target_height: u32,
+    expected_branch_id: u32,
+    memo: MemoBytes,
+) -> Result<PqTxResult, String> {
     if utxos.is_empty() {
         return Err("PQ shielding requires at least one UTXO".into());
     }
@@ -385,7 +487,16 @@ pub fn build_pq_shielding_tx_core<P: Parameters>(
         ));
     }
 
-    let fee = zip317_pq_shielding_fee(parsed_inputs.len());
+    let min_fee = zip317_pq_shielding_fee(parsed_inputs.len());
+    let fee = match fee_override {
+        Some(f) if f < min_fee => {
+            return Err(format!(
+                "fee override {f} zat is below ZIP-317 PQ shielding minimum {min_fee} zat"
+            ));
+        }
+        Some(f) => f,
+        None => min_fee,
+    };
     if total_in <= fee {
         return Err(format!(
             "insufficient PQ transparent funds: total {total_in} zat does not cover fee {fee} zat"
@@ -427,18 +538,35 @@ pub fn build_pq_shielding_tx_core<P: Parameters>(
         .add_ironwood_output::<FeError>(None, recipient, shielded_amount, memo)
         .map_err(|e| format!("add_ironwood_output: {e:?}"))?;
 
-    let fee_rule = zip317::FeeRule::standard();
-    let built = builder
-        .build(
-            &TransparentSigningSet::new(),
-            &[],
-            &[],
-            OsRng10,
-            &NoSaplingProver,
-            &NoSaplingProver,
-            &fee_rule,
-        )
-        .map_err(|e| format!("build v7 PQ shielding tx: {e:?}"))?;
+    let built = if fee > min_fee {
+        let fixed_rule = zcash_primitives::transaction::fees::fixed::FeeRule::non_standard(
+            Zatoshis::from_u64(fee).map_err(|_| "invalid fee".to_string())?,
+        );
+        builder
+            .build(
+                &TransparentSigningSet::new(),
+                &[],
+                &[],
+                OsRng10,
+                &NoSaplingProver,
+                &NoSaplingProver,
+                &fixed_rule,
+            )
+            .map_err(|e| format!("build v7 PQ shielding tx: {e:?}"))?
+    } else {
+        let fee_rule = zip317::FeeRule::standard();
+        builder
+            .build(
+                &TransparentSigningSet::new(),
+                &[],
+                &[],
+                OsRng10,
+                &NoSaplingProver,
+                &NoSaplingProver,
+                &fee_rule,
+            )
+            .map_err(|e| format!("build v7 PQ shielding tx: {e:?}"))?
+    };
 
     let tx = built.transaction();
     let mut raw = Vec::new();
@@ -545,6 +673,41 @@ pub fn build_ironwood_to_pq_tx_core<P: Parameters>(
     target_height: u32,
     expected_branch_id: u32,
 ) -> Result<PqTxResult, String> {
+    let account = zip32::AccountId::try_from(account_index).map_err(|_| "invalid account index")?;
+    let sk = orchard::keys::SpendingKey::from_zip32_seed(bip39_seed, 133, account)
+        .map_err(|e| format!("spending key derivation failed: {e:?}"))?;
+    let fvk = orchard::keys::FullViewingKey::from(&sk);
+    let ask = orchard::keys::SpendAuthorizingKey::from(&sk);
+    build_ironwood_to_pq_tx_with_key_core(
+        base_params,
+        &fvk,
+        &ask,
+        prepared,
+        recipient_pq_address,
+        amount_zat,
+        None,
+        ironwood_anchor,
+        target_height,
+        expected_branch_id,
+    )
+}
+
+/// Build and sign a v7 NU8 transaction spending shielded Ironwood notes using caller-supplied
+/// keys (`fvk`, `ask`) — allowing native callers like `zcli` to use network-specific ZIP-32
+/// `coin_type` (`1` on testnet, `133` on mainnet) while WASM keeps `133`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ironwood_to_pq_tx_with_key_core<P: Parameters>(
+    base_params: P,
+    fvk: &orchard::keys::FullViewingKey,
+    ask: &orchard::keys::SpendAuthorizingKey,
+    prepared: Vec<(orchard::Note, orchard::tree::MerklePath)>,
+    recipient_pq_address: &str,
+    amount_zat: u64,
+    fee_override: Option<u64>,
+    ironwood_anchor: orchard::tree::Anchor,
+    target_height: u32,
+    expected_branch_id: u32,
+) -> Result<PqTxResult, String> {
     if prepared.is_empty() {
         return Err("at least one Ironwood note is required".into());
     }
@@ -557,12 +720,6 @@ pub fn build_ironwood_to_pq_tx_core<P: Parameters>(
         .ok_or_else(|| "unsupported PQ transparent address scheme".to_string())?;
     let commitment = *parsed.commitment();
 
-    let account = zip32::AccountId::try_from(account_index).map_err(|_| "invalid account index")?;
-    let sk = orchard::keys::SpendingKey::from_zip32_seed(bip39_seed, 133, account)
-        .map_err(|e| format!("spending key derivation failed: {e:?}"))?;
-    let fvk = orchard::keys::FullViewingKey::from(&sk);
-    let ask = orchard::keys::SpendAuthorizingKey::from(&sk);
-
     let total_in: u64 = prepared
         .iter()
         .try_fold(0u64, |acc, (n, _)| acc.checked_add(n.value().inner()))
@@ -572,9 +729,7 @@ pub fn build_ironwood_to_pq_tx_core<P: Parameters>(
     let fee_rule = zip317::FeeRule::standard();
     let input_count = prepared.len();
 
-    // Ironwood bundle actions: max(spends, outputs, 2); 1 PQ output (42 bytes) = ceil(42/34) = 2 transparent actions.
-    // Ask the standard ZIP-317 fee rule directly so we never drift from consensus.
-    let fee = fee_rule
+    let min_fee = fee_rule
         .fee_required_with_pq(
             &params,
             BlockHeight::from(target_height),
@@ -588,6 +743,16 @@ pub fn build_ironwood_to_pq_tx_core<P: Parameters>(
         )
         .map_err(|e| format!("fee calculation: {e:?}"))?
         .into_u64();
+
+    let fee = match fee_override {
+        Some(f) if f < min_fee => {
+            return Err(format!(
+                "fee override {f} zat is below ZIP-317 Ironwood->PQ minimum {min_fee} zat"
+            ));
+        }
+        Some(f) => f,
+        None => min_fee,
+    };
 
     if total_in < amount_zat.saturating_add(fee) {
         return Err(format!(
@@ -641,17 +806,34 @@ pub fn build_ironwood_to_pq_tx_core<P: Parameters>(
             .map_err(|e| format!("add_ironwood_output (change): {e:?}"))?;
     }
 
-    let built = builder
-        .build(
-            &TransparentSigningSet::new(),
-            &[],
-            &[ask],
-            OsRng10,
-            &NoSaplingProver,
-            &NoSaplingProver,
-            &fee_rule,
-        )
-        .map_err(|e| format!("build v7 Ironwood->PQ tx: {e:?}"))?;
+    let built = if fee > min_fee {
+        let fixed_rule = zcash_primitives::transaction::fees::fixed::FeeRule::non_standard(
+            Zatoshis::from_u64(fee).map_err(|_| "invalid fee".to_string())?,
+        );
+        builder
+            .build(
+                &TransparentSigningSet::new(),
+                &[],
+                core::slice::from_ref(ask),
+                OsRng10,
+                &NoSaplingProver,
+                &NoSaplingProver,
+                &fixed_rule,
+            )
+            .map_err(|e| format!("build v7 Ironwood->PQ tx: {e:?}"))?
+    } else {
+        builder
+            .build(
+                &TransparentSigningSet::new(),
+                &[],
+                core::slice::from_ref(ask),
+                OsRng10,
+                &NoSaplingProver,
+                &NoSaplingProver,
+                &fee_rule,
+            )
+            .map_err(|e| format!("build v7 Ironwood->PQ tx: {e:?}"))?
+    };
 
     let tx = built.transaction();
     let mut raw = Vec::new();
@@ -665,6 +847,532 @@ pub fn build_ironwood_to_pq_tx_core<P: Parameters>(
         output_zat: amount_zat,
         input_count,
     })
+}
+
+/// Build and sign a v7 NU8 PQ-to-PQ transparent transaction spending Bonsai PQ
+/// UTXOs directly to another PQ transparent address (`tu1...` / `tutest1...`),
+/// returning any change back to the sender's own Bonsai commitment.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pq_to_pq_tx_core<P: Parameters>(
+    base_params: P,
+    bip39_seed: &[u8],
+    account_index: u32,
+    utxos: &[PqTransparentUtxo],
+    recipient_pq_address: &str,
+    amount_zat: u64,
+    fee_override: Option<u64>,
+    target_height: u32,
+    expected_branch_id: u32,
+) -> Result<PqTxResult, String> {
+    if utxos.is_empty() {
+        return Err("PQ->PQ send requires at least one UTXO".into());
+    }
+    if amount_zat == 0 {
+        return Err("send amount must be > 0".into());
+    }
+    let params = NodeParams::new(base_params, expected_branch_id, target_height);
+    require_nu8_branch(&params, target_height, expected_branch_id)?;
+
+    let parsed_dest = pq_lookup::parse(recipient_pq_address.trim(), params.network_type())
+        .map_err(|e| format!("invalid PQ recipient address: {e}"))?;
+    let dest_params = ParameterSet::from_address_scheme(parsed_dest.scheme())
+        .ok_or_else(|| "unsupported PQ recipient scheme".to_string())?;
+    let dest_commitment = *parsed_dest.commitment();
+
+    let seed60 = derive_bonsai_seed60(bip39_seed, account_index)?;
+    let first_key = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &seed60);
+    let pk = first_key.public_key();
+    let own_commitment = single_key::commitment(ParameterSet::Bonsai, &pk)
+        .map_err(|e| format!("bonsai commitment: {e}"))?;
+    let own_addr = pq_lookup::encode(
+        params.network_type(),
+        PqReceiver::new(PqScheme::Bonsai, own_commitment),
+    );
+
+    let mut parsed_inputs = Vec::with_capacity(utxos.len());
+    let mut total_in: u64 = 0;
+    for (i, u) in utxos.iter().enumerate() {
+        if let Some(addr) = &u.address {
+            if addr != &own_addr {
+                return Err(format!(
+                    "PQ UTXO {i} does not belong to this account's Bonsai address"
+                ));
+            }
+        }
+        let mut txid_bytes: [u8; 32] = hex_decode(&u.txid)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| format!("PQ UTXO {i}: invalid txid hex"))?;
+        // Display txid is big-endian; OutPoint stores internal little-endian byte order.
+        txid_bytes.reverse();
+        let value =
+            Zatoshis::from_u64(u.value).map_err(|_| format!("PQ UTXO {i}: invalid value"))?;
+        total_in = total_in
+            .checked_add(u.value)
+            .ok_or_else(|| "PQ input total overflows u64".to_string())?;
+        parsed_inputs.push((
+            OutPoint::new(txid_bytes, u.vout),
+            PqTxOut::new(value, ParameterSet::Bonsai, own_commitment),
+        ));
+    }
+
+    let fee_rule = zip317::FeeRule::standard();
+    let input_size = zcash_primitives::transaction::pq::pq_input_size(BONSAI_UNLOCK_SCRIPT_LEN);
+    let calc_min_fee = |has_change: bool| -> Result<u64, String> {
+        let n_out = 1 + usize::from(has_change);
+        fee_rule
+            .fee_required_with_pq(
+                &params,
+                BlockHeight::from(target_height),
+                [],
+                core::iter::repeat_n(input_size, parsed_inputs.len()),
+                core::iter::repeat_n(PqTxOut::SERIALIZED_SIZE, n_out),
+                0,
+                0,
+                0,
+                0,
+            )
+            .map_err(|e| format!("fee calculation: {e:?}"))
+            .map(Zatoshis::into_u64)
+    };
+    let fee_no_change = calc_min_fee(false)?;
+    let fee_with_change = calc_min_fee(true)?;
+    let (fee, min_fee_used) = match fee_override {
+        Some(f) => {
+            let has_change = total_in > amount_zat.saturating_add(f);
+            let min_req = if has_change {
+                fee_with_change
+            } else {
+                fee_no_change
+            };
+            if f < min_req {
+                return Err(format!(
+                    "fee override {f} zat is below ZIP-317 PQ->PQ minimum {min_req} zat"
+                ));
+            }
+            (f, min_req)
+        }
+        None => {
+            if total_in > amount_zat.saturating_add(fee_with_change) {
+                (fee_with_change, fee_with_change)
+            } else {
+                (fee_no_change, fee_no_change)
+            }
+        }
+    };
+    if total_in < amount_zat.saturating_add(fee) {
+        return Err(format!(
+            "insufficient PQ transparent balance: {total_in} zat < {amount_zat} zat + {fee} zat fee"
+        ));
+    }
+    let change_zat = total_in - amount_zat - fee;
+
+    type FeError = <zip317::FeeRule as FeeRule>::Error;
+    let mut builder = Builder::new(
+        params,
+        BlockHeight::from(target_height),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    )
+    .with_expiry_height(expiry_height(expected_branch_id, target_height));
+
+    builder
+        .propose_version::<FeError>(TxVersion::V7)
+        .map_err(|e| format!("propose_version(V7): {e:?}"))?;
+
+    let mut first_key_opt = Some(first_key);
+    for (outpoint, coin) in parsed_inputs {
+        let sk = first_key_opt
+            .take()
+            .unwrap_or_else(|| bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &seed60));
+        builder
+            .add_transparent_pq_input::<FeError>(sk, outpoint, coin)
+            .map_err(|e| format!("add_transparent_pq_input: {e:?}"))?;
+    }
+
+    let pay_amount =
+        Zatoshis::from_u64(amount_zat).map_err(|_| "invalid payment amount".to_string())?;
+    builder
+        .add_transparent_pq_output::<FeError>(dest_params, &dest_commitment, pay_amount)
+        .map_err(|e| format!("add_transparent_pq_output: {e:?}"))?;
+
+    if change_zat > 0 {
+        let change_amount =
+            Zatoshis::from_u64(change_zat).map_err(|_| "invalid change amount".to_string())?;
+        builder
+            .add_transparent_pq_output::<FeError>(
+                ParameterSet::Bonsai,
+                &own_commitment,
+                change_amount,
+            )
+            .map_err(|e| format!("add_transparent_pq_output (change): {e:?}"))?;
+    }
+
+    let built = if fee > min_fee_used {
+        let fixed_rule = zcash_primitives::transaction::fees::fixed::FeeRule::non_standard(
+            Zatoshis::from_u64(fee).map_err(|_| "invalid fee".to_string())?,
+        );
+        builder
+            .build(
+                &TransparentSigningSet::new(),
+                &[],
+                &[],
+                OsRng10,
+                &NoSaplingProver,
+                &NoSaplingProver,
+                &fixed_rule,
+            )
+            .map_err(|e| format!("build v7 PQ->PQ tx: {e:?}"))?
+    } else {
+        builder
+            .build(
+                &TransparentSigningSet::new(),
+                &[],
+                &[],
+                OsRng10,
+                &NoSaplingProver,
+                &NoSaplingProver,
+                &fee_rule,
+            )
+            .map_err(|e| format!("build v7 PQ->PQ tx: {e:?}"))?
+    };
+
+    let tx = built.transaction();
+    let mut raw = Vec::new();
+    tx.write(&mut raw)
+        .map_err(|e| format!("serialize v7 tx: {e}"))?;
+
+    Ok(PqTxResult {
+        tx_hex: hex_encode(&raw),
+        txid: tx.txid().to_string(),
+        fee_zat: fee,
+        output_zat: amount_zat,
+        input_count: utxos.len(),
+    })
+}
+
+/// Build and sign a v7 NU8 PQ-to-PQ transparent transaction from raw 64-byte BIP-39 seed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_pq_to_pq_tx_from_seed(
+    seed: &[u8; 64],
+    account_index: u32,
+    utxos_json: &str,
+    recipient_pq_address: &str,
+    amount: u64,
+    fee_override: Option<u64>,
+    target_height: u32,
+    expected_branch_id: u32,
+    mainnet: bool,
+) -> Result<JsValue, JsError> {
+    let utxos: Vec<PqTransparentUtxo> = serde_json::from_str(utxos_json)
+        .map_err(|e| JsError::new(&format!("invalid utxos_json: {e}")))?;
+    let res = if mainnet {
+        build_pq_to_pq_tx_core(
+            MainNetwork,
+            seed,
+            account_index,
+            &utxos,
+            recipient_pq_address,
+            amount,
+            fee_override,
+            target_height,
+            expected_branch_id,
+        )
+    } else {
+        build_pq_to_pq_tx_core(
+            TestNetwork,
+            seed,
+            account_index,
+            &utxos,
+            recipient_pq_address,
+            amount,
+            fee_override,
+            target_height,
+            expected_branch_id,
+        )
+    }
+    .map_err(|e| JsError::new(&e))?;
+    serde_wasm_bindgen::to_value(&res).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// JS-facing v7 NU8 PQ-to-PQ transparent transaction builder (hot wallet).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn build_pq_to_pq_tx(
+    seed_phrase: &str,
+    account_index: u32,
+    utxos_json: &str,
+    recipient_pq_address: &str,
+    amount: u64,
+    fee_override: Option<u64>,
+    target_height: u32,
+    expected_branch_id: u32,
+    mainnet: bool,
+) -> Result<JsValue, JsError> {
+    let seed = seed_from_phrase(seed_phrase).map_err(|e| JsError::new(&e))?;
+    build_pq_to_pq_tx_from_seed(
+        &seed,
+        account_index,
+        utxos_json,
+        recipient_pq_address,
+        amount,
+        fee_override,
+        target_height,
+        expected_branch_id,
+        mainnet,
+    )
+}
+
+/// Build an unsigned ZIP 374 PCZT v3 spending Bonsai PQ transparent UTXOs directly
+/// to another PQ transparent address (`tu1...` / `tutest1...`), returning any change
+/// to the sender's own Bonsai commitment — for cold storage signing on Zigner.
+/// Zero Halo 2 proving required (no shielded bundle).
+#[allow(clippy::too_many_arguments)]
+pub fn build_pq_to_pq_pczt_core<P: Parameters>(
+    base_params: P,
+    bonsai_pubkey: &[u8; bonsai::PUBLIC_KEY_BYTES],
+    utxos: &[PqTransparentUtxo],
+    recipient_pq_address: &str,
+    amount_zat: u64,
+    fee_override: Option<u64>,
+    target_height: u32,
+    expected_branch_id: u32,
+) -> Result<V7PcztPair, String> {
+    if utxos.is_empty() {
+        return Err("PQ->PQ PCZT requires at least one UTXO".into());
+    }
+    if amount_zat == 0 {
+        return Err("send amount must be > 0".into());
+    }
+    let params = NodeParams::new(base_params, expected_branch_id, target_height);
+    require_nu8_branch(&params, target_height, expected_branch_id)?;
+
+    let parsed_dest = pq_lookup::parse(recipient_pq_address.trim(), params.network_type())
+        .map_err(|e| format!("invalid PQ recipient address: {e}"))?;
+    let dest_params = ParameterSet::from_address_scheme(parsed_dest.scheme())
+        .ok_or_else(|| "unsupported PQ recipient scheme".to_string())?;
+    let dest_commitment = *parsed_dest.commitment();
+
+    let own_commitment = single_key::commitment(ParameterSet::Bonsai, bonsai_pubkey)
+        .map_err(|e| format!("bonsai commitment: {e}"))?;
+    let own_addr = pq_lookup::encode(
+        params.network_type(),
+        PqReceiver::new(PqScheme::Bonsai, own_commitment),
+    );
+
+    let mut parsed_inputs = Vec::with_capacity(utxos.len());
+    let mut total_in: u64 = 0;
+    for (i, u) in utxos.iter().enumerate() {
+        if let Some(addr) = &u.address {
+            if addr != &own_addr {
+                return Err(format!(
+                    "PQ UTXO {i} does not belong to this account's Bonsai address"
+                ));
+            }
+        }
+        let mut txid_bytes: [u8; 32] = hex_decode(&u.txid)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| format!("PQ UTXO {i}: invalid txid hex"))?;
+        txid_bytes.reverse();
+        let value =
+            Zatoshis::from_u64(u.value).map_err(|_| format!("PQ UTXO {i}: invalid value"))?;
+        total_in = total_in
+            .checked_add(u.value)
+            .ok_or_else(|| "PQ input total overflows u64".to_string())?;
+        parsed_inputs.push((
+            OutPoint::new(txid_bytes, u.vout),
+            PqTxOut::new(value, ParameterSet::Bonsai, own_commitment),
+        ));
+    }
+
+    let fee_rule = zip317::FeeRule::standard();
+    let input_size = zcash_primitives::transaction::pq::pq_input_size(BONSAI_UNLOCK_SCRIPT_LEN);
+    let calc_min_fee = |has_change: bool| -> Result<u64, String> {
+        let n_out = 1 + usize::from(has_change);
+        fee_rule
+            .fee_required_with_pq(
+                &params,
+                BlockHeight::from(target_height),
+                [],
+                core::iter::repeat_n(input_size, parsed_inputs.len()),
+                core::iter::repeat_n(PqTxOut::SERIALIZED_SIZE, n_out),
+                0,
+                0,
+                0,
+                0,
+            )
+            .map_err(|e| format!("fee calculation: {e:?}"))
+            .map(Zatoshis::into_u64)
+    };
+    let fee_no_change = calc_min_fee(false)?;
+    let fee_with_change = calc_min_fee(true)?;
+    let fee = match fee_override {
+        Some(f) => {
+            let has_change = total_in > amount_zat.saturating_add(f);
+            let min_req = if has_change {
+                fee_with_change
+            } else {
+                fee_no_change
+            };
+            if f < min_req {
+                return Err(format!(
+                    "fee override {f} zat is below ZIP-317 PQ->PQ minimum {min_req} zat"
+                ));
+            }
+            f
+        }
+        None => {
+            if total_in > amount_zat.saturating_add(fee_with_change) {
+                fee_with_change
+            } else {
+                fee_no_change
+            }
+        }
+    };
+    if total_in < amount_zat.saturating_add(fee) {
+        return Err(format!(
+            "insufficient PQ transparent balance: {total_in} zat < {amount_zat} zat + {fee} zat fee"
+        ));
+    }
+    let change_zat = total_in - amount_zat - fee;
+    let resolved_expiry = expiry_height(expected_branch_id, target_height);
+
+    type FeError = <zip317::FeeRule as FeeRule>::Error;
+    let mut builder = Builder::new(
+        params,
+        BlockHeight::from(target_height),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    )
+    .with_expiry_height(resolved_expiry);
+
+    builder
+        .propose_version::<FeError>(TxVersion::V7)
+        .map_err(|e| format!("propose_version(V7): {e:?}"))?;
+
+    for (outpoint, coin) in parsed_inputs {
+        builder
+            .add_transparent_pq_input_external::<FeError>(bonsai_pubkey, outpoint, coin)
+            .map_err(|e| format!("add_transparent_pq_input_external: {e:?}"))?;
+    }
+
+    let pay_amount =
+        Zatoshis::from_u64(amount_zat).map_err(|_| "invalid payment amount".to_string())?;
+    builder
+        .add_transparent_pq_output::<FeError>(dest_params, &dest_commitment, pay_amount)
+        .map_err(|e| format!("add_transparent_pq_output: {e:?}"))?;
+
+    if change_zat > 0 {
+        let change_amount =
+            Zatoshis::from_u64(change_zat).map_err(|_| "invalid change amount".to_string())?;
+        builder
+            .add_transparent_pq_output::<FeError>(
+                ParameterSet::Bonsai,
+                &own_commitment,
+                change_amount,
+            )
+            .map_err(|e| format!("add_transparent_pq_output (change): {e:?}"))?;
+    }
+
+    let fixed_fee = zcash_primitives::transaction::fees::fixed::FeeRule::non_standard(
+        Zatoshis::from_u64(fee).map_err(|_| "invalid fee".to_string())?,
+    );
+    let pczt_result = builder
+        .build_for_pczt(OsRng10, &fixed_fee)
+        .map_err(|e| format!("build_for_pczt(V7 PQ->PQ): {e:?}"))?;
+    let mut pczt =
+        pczt::v3::Pczt::from_parts(pczt_result.pczt_parts, BlockHeight::from(target_height))
+            .map_err(|e| format!("pczt::v3::Pczt::from_parts: {e:?}"))?;
+    pczt.finalize_io()
+        .map_err(|e| format!("pczt v3 finalize_io: {e:?}"))?;
+
+    let device_pczt = pczt.serialize();
+    let retained_pczt = device_pczt.clone();
+
+    Ok(V7PcztPair {
+        device_pczt,
+        retained_pczt,
+        action_count: utxos.len() as u32,
+        fee_zat: fee,
+        output_zat: amount_zat,
+        input_count: utxos.len(),
+        expiry_height: u32::from(resolved_expiry),
+    })
+}
+
+/// JS-facing unsigned v7 NU8 PQ->PQ cold-storage PCZT v3 builder (for Zigner).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn build_pq_to_pq_pczt(
+    bonsai_pubkey_hex: &str,
+    utxos_json: &str,
+    recipient_pq_address: &str,
+    amount: u64,
+    fee_override: Option<u64>,
+    target_height: u32,
+    expected_branch_id: u32,
+    mainnet: bool,
+) -> Result<JsValue, JsError> {
+    let raw_pk = hex_decode(bonsai_pubkey_hex.trim())
+        .ok_or_else(|| JsError::new("invalid bonsai_pubkey_hex"))?;
+    let pk: [u8; bonsai::PUBLIC_KEY_BYTES] = raw_pk
+        .as_slice()
+        .try_into()
+        .map_err(|_| JsError::new("bonsai_pubkey_hex must be 40 bytes"))?;
+    let utxos: Vec<PqTransparentUtxo> = serde_json::from_str(utxos_json)
+        .map_err(|e| JsError::new(&format!("invalid utxos_json: {e}")))?;
+    let pair = if mainnet {
+        build_pq_to_pq_pczt_core(
+            MainNetwork,
+            &pk,
+            &utxos,
+            recipient_pq_address,
+            amount,
+            fee_override,
+            target_height,
+            expected_branch_id,
+        )
+    } else {
+        build_pq_to_pq_pczt_core(
+            TestNetwork,
+            &pk,
+            &utxos,
+            recipient_pq_address,
+            amount,
+            fee_override,
+            target_height,
+            expected_branch_id,
+        )
+    }
+    .map_err(|e| JsError::new(&e))?;
+
+    #[derive(Serialize)]
+    struct Out {
+        pczt_hex: String,
+        retained_pczt_hex: String,
+        fee: u64,
+        output_zat: u64,
+        input_count: usize,
+        expiry_height: u32,
+    }
+    serde_wasm_bindgen::to_value(&Out {
+        pczt_hex: hex_encode(&pair.device_pczt),
+        retained_pczt_hex: hex_encode(&pair.retained_pczt),
+        fee: pair.fee_zat,
+        output_zat: pair.output_zat,
+        input_count: pair.input_count,
+        expiry_height: pair.expiry_height,
+    })
+    .map_err(|e| JsError::new(&format!("serialization failed: {e}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1701,5 +2409,258 @@ mod tests {
             .authenticate_spend(&pq_parts.inputs()[0].script_sig().0 .0)
             .unwrap();
         assert_eq!(spend.sig_op_count(), 1);
+    }
+
+    #[test]
+    fn parse_pq_recipient_validates_network_and_rejects_non_pq() {
+        let main = derive_bonsai_address_core(&[0x41u8; 64], 0, true).unwrap();
+        let test = derive_bonsai_address_core(&[0x41u8; 64], 0, false).unwrap();
+        assert!(parse_pq_recipient(&main.address, true).is_ok());
+        assert!(parse_pq_recipient(&test.address, false).is_ok());
+        // Cross-network must fail.
+        assert!(parse_pq_recipient(&main.address, false).is_err());
+        assert!(parse_pq_recipient(&test.address, true).is_err());
+        // Legacy / shielded / garbage must fail.
+        assert!(parse_pq_recipient("t1Hsc10ucQ6f8dZ1N8B1p7vS6G2R3Z4a5b6", true).is_err());
+        assert!(parse_pq_recipient("u1invalid", true).is_err());
+        assert!(parse_pq_recipient("", false).is_err());
+    }
+
+    #[test]
+    fn pq_to_pq_roundtrips_with_change_exact_sweep_and_guards() {
+        use zcash_transparent::pq::output::PqOutput;
+
+        let sender_seed = [0x51u8; 64];
+        let dest_seed = [0x52u8; 64];
+        let sender = derive_bonsai_address_core(&sender_seed, 0, false).unwrap();
+        let dest = derive_bonsai_address_core(&dest_seed, 0, false).unwrap();
+        let sender_pk: [u8; bonsai::PUBLIC_KEY_BYTES] = hex_decode(&sender.public_key_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let utxos = vec![PqTransparentUtxo {
+            txid: "bb".repeat(32),
+            vout: 2,
+            value: 1_000_000,
+            address: Some(sender.address.clone()),
+        }];
+
+        // Pre-NU8 branch must fail closed.
+        assert!(build_pq_to_pq_tx_core(
+            TestNetwork,
+            &sender_seed,
+            0,
+            &utxos,
+            &dest.address,
+            300_000,
+            None,
+            4_750_000,
+            crate::node_params::NU7_BRANCH_ID,
+        )
+        .is_err());
+
+        // Fee floor rejection.
+        let fee_change = zip317_pq_to_pq_fee(1, true);
+        assert!(build_pq_to_pq_tx_core(
+            TestNetwork,
+            &sender_seed,
+            0,
+            &utxos,
+            &dest.address,
+            300_000,
+            Some(fee_change - 1),
+            4_750_000,
+            NU8_BRANCH_ID,
+        )
+        .is_err());
+
+        // Send with change back to sender's Bonsai commitment.
+        let res_change = build_pq_to_pq_tx_core(
+            TestNetwork,
+            &sender_seed,
+            0,
+            &utxos,
+            &dest.address,
+            300_000,
+            None,
+            4_750_000,
+            NU8_BRANCH_ID,
+        )
+        .unwrap();
+        assert_eq!(res_change.fee_zat, fee_change);
+        let raw = hex_decode(&res_change.tx_hex).unwrap();
+        let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
+        assert_eq!(tx.version(), TxVersion::V7);
+        let pq_parts = tx.pq_parts().expect("v7 pq parts");
+        assert_eq!(pq_parts.inputs().len(), 1);
+        assert_eq!(pq_parts.outputs().len(), 2);
+        assert_eq!(pq_parts.outputs()[0].value().into_u64(), 300_000);
+        assert_eq!(hex_encode(pq_parts.outputs()[0].commitment()), dest.commitment_hex);
+        assert_eq!(pq_parts.outputs()[1].value().into_u64(), 1_000_000 - 300_000 - fee_change);
+        assert_eq!(hex_encode(pq_parts.outputs()[1].commitment()), sender.commitment_hex);
+        let body = single_key::body(ParameterSet::Bonsai, &sender_pk).unwrap();
+        let pq_out = PqOutput::committing_to(ParameterSet::Bonsai, &body).unwrap();
+        assert_eq!(
+            pq_out
+                .authenticate_spend(&pq_parts.inputs()[0].script_sig().0 .0)
+                .unwrap()
+                .sig_op_count(),
+            1
+        );
+
+        // Exact sweep without change output.
+        let fee_sweep = zip317_pq_to_pq_fee(1, false);
+        let res_sweep = build_pq_to_pq_tx_core(
+            TestNetwork,
+            &sender_seed,
+            0,
+            &utxos,
+            &dest.address,
+            1_000_000 - fee_sweep,
+            None,
+            4_750_000,
+            NU8_BRANCH_ID,
+        )
+        .unwrap();
+        assert_eq!(res_sweep.fee_zat, fee_sweep);
+        let raw_s = hex_decode(&res_sweep.tx_hex).unwrap();
+        let tx_s = Transaction::read(&raw_s[..], BranchId::Nu8).unwrap();
+        assert_eq!(tx_s.pq_parts().unwrap().outputs().len(), 1);
+        assert_eq!(
+            tx_s.pq_parts().unwrap().outputs()[0].value().into_u64(),
+            1_000_000 - fee_sweep
+        );
+    }
+
+    #[test]
+    fn ironwood_to_pq_with_key_supports_testnet_coin_type_1() {
+        use incrementalmerkletree::frontier::CommitmentTree;
+        use incrementalmerkletree::witness::IncrementalWitness;
+        use orchard::note::{Note, RandomSeed, Rho};
+        use orchard::tree::MerkleHashOrchard;
+        use orchard::value::NoteValue;
+
+        let seed = [0x61u8; 64];
+        let dest = derive_bonsai_address_core(&[0x62u8; 64], 0, false).unwrap();
+        let sk = orchard::keys::SpendingKey::from_zip32_seed(
+            &seed,
+            1, // testnet coin_type = 1 (zcli default)
+            zip32::AccountId::try_from(0u32).unwrap(),
+        )
+        .unwrap();
+        let fvk = orchard::keys::FullViewingKey::from(&sk);
+        let ask = orchard::keys::SpendAuthorizingKey::from(&sk);
+        let addr = fvk.address_at(0u64, orchard::keys::Scope::External);
+
+        let rho = Rho::from_bytes(&[9u8; 32]).unwrap();
+        let rseed = RandomSeed::from_bytes([10u8; 32], &rho).unwrap();
+        let note = Note::from_parts(
+            addr,
+            NoteValue::from_raw(1_000_000),
+            rho,
+            rseed,
+            orchard::note::NoteVersion::V3,
+        )
+        .unwrap();
+        let cmx = orchard::note::ExtractedNoteCommitment::from(note.commitment());
+        let mut tree: CommitmentTree<MerkleHashOrchard, 32> = CommitmentTree::empty();
+        tree.append(MerkleHashOrchard::from_cmx(&cmx)).unwrap();
+        let witness = IncrementalWitness::from_tree(tree).unwrap();
+        let path: orchard::tree::MerklePath = witness.path().unwrap().into();
+        let anchor: orchard::tree::Anchor = witness.root().into();
+
+        let res = build_ironwood_to_pq_tx_with_key_core(
+            TestNetwork,
+            &fvk,
+            &ask,
+            vec![(note, path)],
+            &dest.address,
+            250_000,
+            None,
+            anchor,
+            4_750_000,
+            NU8_BRANCH_ID,
+        )
+        .unwrap();
+        assert_eq!(res.fee_zat, zip317_ironwood_to_pq_fee(1, true));
+        let raw = hex_decode(&res.tx_hex).unwrap();
+        let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
+        assert_eq!(tx.version(), TxVersion::V7);
+        assert_eq!(tx.pq_parts().unwrap().outputs().len(), 1);
+        assert_eq!(tx.pq_parts().unwrap().outputs()[0].value().into_u64(), 250_000);
+    }
+
+    #[test]
+    fn v7_pq_to_pq_pczt_roundtrips_cold_bonsai_sign() {
+        use zcash_transparent::pq::output::PqOutput;
+
+        let sender_seed = [0x71u8; 64];
+        let dest_seed = [0x72u8; 64];
+        let sender = derive_bonsai_address_core(&sender_seed, 0, false).unwrap();
+        let dest = derive_bonsai_address_core(&dest_seed, 0, false).unwrap();
+        let sender_pk: [u8; bonsai::PUBLIC_KEY_BYTES] = hex_decode(&sender.public_key_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let utxos = vec![PqTransparentUtxo {
+            txid: "cc".repeat(32),
+            vout: 1,
+            value: 1_000_000,
+            address: Some(sender.address.clone()),
+        }];
+
+        let pair = build_pq_to_pq_pczt_core(
+            TestNetwork,
+            &sender_pk,
+            &utxos,
+            &dest.address,
+            300_000,
+            None,
+            4_750_000,
+            NU8_BRANCH_ID,
+        )
+        .unwrap();
+        assert!(is_pczt_v3(&pair.device_pczt));
+        let expected_fee = zip317_pq_to_pq_fee(1, true);
+        assert_eq!(pair.fee_zat, expected_fee);
+        assert_eq!(pair.output_zat, 300_000);
+
+        // Simulate Zigner cold signer signing the pure PQ->PQ PCZT v3.
+        let mut dev = parse_pczt_v3_any_network(&pair.device_pczt).unwrap();
+        let review = dev.review_shielded().unwrap();
+        assert!(review.orchard.is_empty());
+        assert!(review.ironwood.is_empty());
+        let bonsai_sk = bonsai_signing_key(&sender_seed, 0).unwrap();
+        dev.sign_bonsai(|req| -> Result<Option<Vec<u8>>, String> {
+            assert_eq!(req.public_key(), &sender_pk);
+            let sig = bonsai_sk
+                .sign(req.digest(), req.signing_context())
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(Some(sig.to_vec()))
+        })
+        .unwrap();
+
+        let raw = combine_and_extract_v7_pczt_bytes(&pair.retained_pczt, &dev.serialize()).unwrap();
+        let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
+        assert_eq!(tx.version(), TxVersion::V7);
+        let pq_parts = tx.pq_parts().expect("v7 pq parts");
+        assert_eq!(pq_parts.inputs().len(), 1);
+        assert_eq!(pq_parts.outputs().len(), 2);
+        assert_eq!(pq_parts.outputs()[0].value().into_u64(), 300_000);
+        assert_eq!(hex_encode(pq_parts.outputs()[0].commitment()), dest.commitment_hex);
+        assert_eq!(
+            pq_parts.outputs()[1].value().into_u64(),
+            1_000_000 - 300_000 - expected_fee
+        );
+        assert_eq!(hex_encode(pq_parts.outputs()[1].commitment()), sender.commitment_hex);
+        let body = single_key::body(ParameterSet::Bonsai, &sender_pk).unwrap();
+        let pq_out = PqOutput::committing_to(ParameterSet::Bonsai, &body).unwrap();
+        assert_eq!(
+            pq_out
+                .authenticate_spend(&pq_parts.inputs()[0].script_sig().0 .0)
+                .unwrap()
+                .sig_op_count(),
+            1
+        );
     }
 }

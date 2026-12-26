@@ -108,6 +108,12 @@ pub async fn migrate(
     mainnet: bool,
     json: bool,
 ) -> Result<(), Error> {
+    if !json {
+        eprintln!(
+            "note: Ironwood carries post-quantum upgrade risk. After migrating, consider moving \
+             funds to your NU8 PQ transparent cold-storage address (`zcli view address --pq`)."
+        );
+    }
     let (selected, cached_frontier, sync_height) = {
         let wallet = Wallet::open(&Wallet::default_path())?;
         let (_balance, notes) = wallet.shielded_balance()?;

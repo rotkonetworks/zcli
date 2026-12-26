@@ -155,6 +155,14 @@ pub async fn send_airgap_with_fvk(
     mainnet: bool,
     json: bool,
 ) -> Result<(), Error> {
+    if zafu_wasm::pq_transparent::parse_pq_recipient(recipient, mainnet).is_ok() {
+        if memo.is_some_and(|m| !m.is_empty()) {
+            return Err(Error::Transaction(
+                "a memo cannot be attached to a PQ transparent recipient. Drop --memo.".into(),
+            ));
+        }
+        return send_airgap_to_pq_fvk(fvk, amount_str, recipient, endpoint, mainnet, json).await;
+    }
     if recipient.starts_with("t1") || recipient.starts_with("tm") {
         return send_airgap_to_transparent_fvk(fvk, amount_str, recipient, endpoint, mainnet, json)
             .await;
@@ -559,5 +567,211 @@ async fn send_airgap_to_transparent_fvk(
         )));
     }
 
+    Ok(())
+}
+
+/// z→pq airgap send (FVK-based, Ironwood notes → v7 ZIP 374 PCZT v3 for Zigner cold signing)
+async fn send_airgap_to_pq_fvk(
+    fvk: &FullViewingKey,
+    amount_str: &str,
+    recipient: &str,
+    endpoint: &str,
+    mainnet: bool,
+    json: bool,
+) -> Result<(), Error> {
+    use zcash_protocol::consensus::{MainNetwork, TestNetwork};
+
+    let amount_zat = crate::ops::send::parse_amount(amount_str)?;
+
+    let (selected, cached_frontier, sync_height) = {
+        let wallet = Wallet::open(&Wallet::default_path())?;
+        let (_balance, notes) = wallet.shielded_balance()?;
+        let iw_notes: Vec<_> = notes
+            .into_iter()
+            .filter(|n| n.pool == crate::wallet::Pool::Ironwood)
+            .collect();
+        let mut sorted = iw_notes;
+        sorted.sort_by(|a, b| b.value.cmp(&a.value).then(b.position.cmp(&a.position)));
+        let est_fee = zafu_wasm::pq_transparent::zip317_ironwood_to_pq_fee(1, true);
+        let needed = amount_zat + est_fee;
+        let mut chosen = Vec::new();
+        let mut sum = 0u64;
+        for n in sorted {
+            sum = sum.saturating_add(n.value);
+            chosen.push(n);
+            if sum >= needed {
+                break;
+            }
+        }
+        if sum < needed {
+            return Err(Error::InsufficientFunds {
+                have: sum,
+                need: needed,
+            });
+        }
+        let frontier = wallet.tree_frontier(crate::wallet::Pool::Ironwood).ok().flatten();
+        let sh = wallet.sync_height().unwrap_or(0);
+        (chosen, frontier, sh)
+    };
+
+    let total_in: u64 = selected.iter().map(|n| n.value).sum();
+    let has_change = total_in
+        > amount_zat + zafu_wasm::pq_transparent::zip317_ironwood_to_pq_fee(selected.len(), true);
+    let fee = zafu_wasm::pq_transparent::zip317_ironwood_to_pq_fee(selected.len(), has_change);
+    if total_in < amount_zat + fee {
+        return Err(Error::InsufficientFunds {
+            have: total_in,
+            need: amount_zat + fee,
+        });
+    }
+
+    let client = ZidecarClient::connect(endpoint).await?;
+    let branch_id = client.resolve_branch_id().await?;
+    if branch_id != zafu_wasm::node_params::NU8_BRANCH_ID {
+        return Err(Error::Transaction(format!(
+            "refusing to build airgap Ironwood→PQ PCZT v3: node reports branch {:#010x}, need NU8 ({:#010x}).",
+            branch_id,
+            zafu_wasm::node_params::NU8_BRANCH_ID
+        )));
+    }
+    let (tip, _) = client.get_tip().await?;
+    if !json {
+        eprintln!(
+            "airgap z→pq: {:.8} ZEC → {} ({} ironwood note(s), fee {:.8} ZEC)",
+            amount_zat as f64 / 1e8,
+            recipient,
+            selected.len(),
+            fee as f64 / 1e8
+        );
+        eprintln!("building merkle witnesses...");
+    }
+    let (anchor, paths) = witness::build_witnesses(
+        &client,
+        &selected,
+        tip,
+        crate::wallet::Pool::Ironwood,
+        json,
+        cached_frontier,
+        sync_height,
+    )
+    .await?;
+    let iw_notes: Vec<orchard::Note> = selected
+        .iter()
+        .map(|n| n.reconstruct_note())
+        .collect::<Result<_, _>>()?;
+    let spends: Vec<(orchard::Note, orchard::tree::MerklePath)> =
+        iw_notes.into_iter().zip(paths).collect();
+
+    if !json {
+        eprintln!("building + proving ZIP 374 PCZT v3 (halo 2, ironwood→pq)...");
+    }
+    let fvk_clone = fvk.clone();
+    let recip_owned = recipient.to_string();
+    let expiry_delta = zafu_wasm::node_params::default_expiry_delta(branch_id);
+    let pair = tokio::task::spawn_blocking(move || {
+        if mainnet {
+            zafu_wasm::pq_transparent::build_v7_pq_send_pczt_core(
+                MainNetwork,
+                &fvk_clone,
+                spends,
+                &recip_owned,
+                amount_zat,
+                fee,
+                anchor,
+                tip,
+                branch_id,
+                expiry_delta,
+            )
+        } else {
+            zafu_wasm::pq_transparent::build_v7_pq_send_pczt_core(
+                TestNetwork,
+                &fvk_clone,
+                spends,
+                &recip_owned,
+                amount_zat,
+                fee,
+                anchor,
+                tip,
+                branch_id,
+                expiry_delta,
+            )
+        }
+    })
+    .await
+    .map_err(|e| Error::Other(format!("spawn_blocking: {e}")))?
+    .map_err(Error::Transaction)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "action": "pczt_v3_sign_request",
+                "device_pczt_hex": hex::encode(&pair.device_pczt),
+                "action_count": pair.action_count,
+                "fee_zat": pair.fee_zat,
+                "amount_zat": pair.output_zat,
+                "expiry_height": pair.expiry_height,
+            })
+        );
+    } else {
+        eprintln!("sign this ZIP 374 PCZT v3 with Zigner ({} action(s)):", pair.action_count);
+        eprintln!("device_pczt_hex: {}", hex::encode(&pair.device_pczt));
+    }
+
+    let signed_pczt_bytes = if json {
+        use std::io::{self, Read};
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| Error::Other(format!("read stdin: {e}")))?;
+        hex::decode(buf.trim()).map_err(|e| Error::Other(format!("invalid hex: {e}")))?
+    } else {
+        read_response()?
+    };
+
+    let tx_bytes = zafu_wasm::pq_transparent::combine_and_extract_v7_pczt_bytes(
+        &pair.retained_pczt,
+        &signed_pczt_bytes,
+    )
+    .map_err(Error::Transaction)?;
+
+    let result = client.send_transaction(tx_bytes).await?;
+    if result.is_success() {
+        let w = Wallet::open(&Wallet::default_path())?;
+        let _ = w.insert_sent_tx(&crate::wallet::SentTx {
+            txid: result.txid.clone(),
+            amount: amount_zat,
+            fee,
+            recipient: recipient.to_string(),
+            tx_type: "z→pq (airgap)".into(),
+            block_height: 0,
+            memo: None,
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "txid": result.txid,
+                "amount_zat": amount_zat,
+                "fee_zat": fee,
+                "recipient": recipient,
+                "type": "z→pq (airgap)",
+                "success": result.is_success(),
+                "error": result.error_message,
+            })
+        );
+    } else if result.is_success() {
+        println!("txid: {}", result.txid);
+    } else {
+        return Err(Error::Transaction(format!(
+            "broadcast failed ({}): {}",
+            result.error_code, result.error_message
+        )));
+    }
     Ok(())
 }
