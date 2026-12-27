@@ -1,3 +1,6 @@
+#![allow(unknown_lints)]
+#![allow(clippy::large_unopt_stack_frames)]
+
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -775,7 +778,13 @@ pub enum MultisigAction {
         /// diversifier index (default 0)
         #[arg(short, long, default_value_t = 0)]
         index: u32,
+        /// optional 32-byte spending-key seed hex for deterministic FVK/address derivation
+        #[arg(long)]
+        sk: Option<String>,
     },
+
+    /// migrate FROST Ironwood funds into an NU8 Bonsai PQ transparent address (tu1.../tutest1...)
+    MigratePq(Box<MigratePqArgs>),
 
     /// spend-authorize round 2: produce FROST share bound to sighash + alpha
     SpendSign {
@@ -911,4 +920,41 @@ pub enum MerchantAction {
         /// cold storage address to store (omit to show current)
         address: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+pub struct MigratePqArgs {
+    /// vault label or path to vault JSON (repeat t times for tagged DKG vaults)
+    #[arg(long = "vault")]
+    pub vaults: Vec<String>,
+    /// FROST public key package (hex or path; required when not using --vault)
+    #[arg(long)]
+    pub pkp: Option<String>,
+    /// Orchard FVK (96-byte hex or uview1.../uviewtest1...; optional with --vault or --sk)
+    #[arg(long)]
+    pub fvk: Option<String>,
+    /// 32-byte viewing-key seed hex (for deterministic dealer/DKG vaults)
+    #[arg(long)]
+    pub sk: Option<String>,
+    /// FROST signer key package (hex or path; repeat t times)
+    #[arg(long = "key-package")]
+    pub key_packages: Vec<String>,
+    /// destination PQ transparent address (tu1.../tutest1...; defaults to this wallet's --pq address)
+    #[arg(long)]
+    pub to: Option<String>,
+    /// PQ Bonsai account index used when --to is omitted
+    #[arg(long, default_value_t = 0)]
+    pub account: u32,
+    /// amount in ZEC to migrate (omit to sweep all unspent Ironwood notes)
+    #[arg(long)]
+    pub amount: Option<String>,
+    /// block height to start scanning Ironwood notes from (defaults to tip - 2000)
+    #[arg(long)]
+    pub birthday: Option<u32>,
+    /// fee override in zatoshis (ZIP-317 auto-computed if omitted)
+    #[arg(long)]
+    pub fee: Option<u64>,
+    /// build, prove, FROST-sign, and verify the v7 transaction without broadcasting
+    #[arg(long)]
+    pub dry_run: bool,
 }

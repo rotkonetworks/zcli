@@ -101,15 +101,30 @@ pub fn aggregate_shares(
 pub fn derive_address(
     public_key_package_hex: &str,
     diversifier_index: u32,
+    mainnet: bool,
+    sk_hex: Option<&str>,
 ) -> Result<String, Error> {
-    let raw = orchestrate::derive_address_raw(public_key_package_hex, diversifier_index)
-        .map_err(|e| Error::Other(e.to_string()))?;
+    let raw = match sk_hex {
+        Some(h) => {
+            let sk_bytes: [u8; 32] = hex::decode(h.trim())
+                .map_err(|e| Error::Other(format!("invalid --sk hex: {e}")))?
+                .try_into()
+                .map_err(|_| Error::Other("--sk must be 32 bytes hex".into()))?;
+            orchestrate::derive_address_from_sk(public_key_package_hex, sk_bytes, diversifier_index)
+        }
+        None => orchestrate::derive_address_raw(public_key_package_hex, diversifier_index),
+    }
+    .map_err(|e| Error::Other(e.to_string()))?;
     use zcash_address::unified::{Encoding, Revision, Uitem};
     let items = vec![Uitem::Data(zcash_address::unified::Receiver::Orchard(raw))];
     let ua = zcash_address::unified::Address::try_from_items(Revision::R0, items)
         .map_err(|e| Error::Other(format!("UA construction: {}", e)))?;
     // NU6.3 fork: zcash_address::Network removed → zcash_protocol NetworkType.
-    let network = zcash_protocol::consensus::NetworkType::Main;
+    let network = if mainnet {
+        zcash_protocol::consensus::NetworkType::Main
+    } else {
+        zcash_protocol::consensus::NetworkType::Test
+    };
     Ok(ua.encode(&network))
 }
 

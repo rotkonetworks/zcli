@@ -98,12 +98,26 @@ pub async fn send_from_pq(
     use crate::wallet::{SentTx, Wallet};
     use zcash_protocol::consensus::{MainNetwork, TestNetwork};
 
-    if memo.is_some_and(|m| !m.is_empty()) {
-        return Err(Error::Transaction(
-            "a memo cannot be attached to a PQ transparent transfer. Drop --memo.".into(),
-        ));
-    }
-    zafu_wasm::pq_transparent::parse_pq_recipient(recipient, mainnet).map_err(Error::Address)?;
+    let is_pq_dest = zafu_wasm::pq_transparent::parse_pq_recipient(recipient, mainnet).is_ok();
+    let shielded_dest = if is_pq_dest {
+        if memo.is_some_and(|m| !m.is_empty()) {
+            return Err(Error::Transaction(
+                "a memo cannot be attached to a PQ transparent transfer. Drop --memo.".into(),
+            ));
+        }
+        None
+    } else {
+        match zafu_wasm::parse_ironwood_recipient(recipient, mainnet).map_err(Error::Address)? {
+            zafu_wasm::IronwoodRecipient::Shielded(addr) => Some(addr),
+            zafu_wasm::IronwoodRecipient::Transparent(_) => {
+                return Err(Error::Transaction(
+                    "sending directly from PQ transparent to legacy t-address is not supported; \
+                     send to a PQ transparent (tu1…/tutest1…) or shielded Ironwood (u1…/utest1…) address."
+                        .into(),
+                ));
+            }
+        }
+    };
     let amount_zat = parse_amount(amount_str)?;
     if amount_zat == 0 {
         return Err(Error::Transaction("amount must be > 0".into()));
@@ -118,9 +132,10 @@ pub async fn send_from_pq(
 
     let client = ZidecarClient::connect(endpoint).await?;
     let branch_id = client.resolve_branch_id().await?;
+    let tx_kind = if is_pq_dest { "pq→pq" } else { "pq→z" };
     if branch_id != zafu_wasm::node_params::NU8_BRANCH_ID {
         return Err(Error::Transaction(format!(
-            "refusing to build a PQ→PQ send: the node reports consensus branch id {:#010x}, \
+            "refusing to build a {tx_kind} send: the node reports consensus branch id {:#010x}, \
              but v7 PQ transparent spends require NU8 ({:#010x}).",
             branch_id,
             zafu_wasm::node_params::NU8_BRANCH_ID
@@ -135,17 +150,25 @@ pub async fn send_from_pq(
         )));
     }
     // Largest-first selection to minimize expensive Bonsai signatures (~7.8 KiB each).
-    utxos.sort_by(|a, b| b.value_zat.cmp(&a.value_zat));
+    utxos.sort_by_key(|u| std::cmp::Reverse(u.value_zat));
     let mut selected = Vec::new();
     let mut total_in = 0u64;
     for u in utxos {
         total_in = total_in.saturating_add(u.value_zat);
         selected.push(u);
         let est_fee = fee_override.unwrap_or_else(|| {
-            zafu_wasm::pq_transparent::zip317_pq_to_pq_fee(selected.len(), true)
+            if is_pq_dest {
+                zafu_wasm::pq_transparent::zip317_pq_to_pq_fee(selected.len(), true)
+            } else {
+                zafu_wasm::pq_transparent::zip317_pq_to_ironwood_fee(selected.len(), true)
+            }
         });
         let sweep_fee = fee_override.unwrap_or_else(|| {
-            zafu_wasm::pq_transparent::zip317_pq_to_pq_fee(selected.len(), false)
+            if is_pq_dest {
+                zafu_wasm::pq_transparent::zip317_pq_to_pq_fee(selected.len(), false)
+            } else {
+                zafu_wasm::pq_transparent::zip317_pq_to_ironwood_fee(selected.len(), false)
+            }
         });
         if total_in >= amount_zat.saturating_add(est_fee)
             || total_in == amount_zat.saturating_add(sweep_fee)
@@ -159,7 +182,51 @@ pub async fn send_from_pq(
         .map(|u| client_utxo_to_pq_utxo(u, &own.address))
         .collect();
 
-    let built = if mainnet {
+    let built = if let Some(dest_addr) = shielded_dest {
+        let mut memo_bytes = [0u8; 512];
+        if let Some(m) = memo {
+            let mb = m.as_bytes();
+            if mb.len() > 512 {
+                return Err(Error::Transaction("memo exceeds 512 bytes".into()));
+            }
+            memo_bytes[..mb.len()].copy_from_slice(mb);
+        }
+        let memo_parsed = zcash_protocol::memo::MemoBytes::from_bytes(&memo_bytes)
+            .map_err(|e| Error::Transaction(format!("invalid memo: {e}")))?;
+        let seed_bytes = *seed.as_bytes();
+        let pq_utxos_owned = pq_utxos;
+        tokio::task::spawn_blocking(move || {
+            if mainnet {
+                zafu_wasm::pq_transparent::build_pq_to_ironwood_tx_core(
+                    MainNetwork,
+                    &seed_bytes,
+                    account,
+                    &pq_utxos_owned,
+                    dest_addr,
+                    amount_zat,
+                    fee_override,
+                    tip,
+                    branch_id,
+                    memo_parsed,
+                )
+            } else {
+                zafu_wasm::pq_transparent::build_pq_to_ironwood_tx_core(
+                    TestNetwork,
+                    &seed_bytes,
+                    account,
+                    &pq_utxos_owned,
+                    dest_addr,
+                    amount_zat,
+                    fee_override,
+                    tip,
+                    branch_id,
+                    memo_parsed,
+                )
+            }
+        })
+        .await
+        .map_err(|e| Error::Transaction(format!("join error: {e}")))?
+    } else if mainnet {
         zafu_wasm::pq_transparent::build_pq_to_pq_tx_core(
             MainNetwork,
             seed.as_bytes(),
@@ -192,7 +259,7 @@ pub async fn send_from_pq(
                 "{}",
                 serde_json::json!({
                     "dry_run": true,
-                    "type": "pq→pq",
+                    "type": tx_kind,
                     "txid": built.txid,
                     "amount_zat": built.output_zat,
                     "fee_zat": built.fee_zat,
@@ -201,7 +268,7 @@ pub async fn send_from_pq(
                 })
             );
         } else {
-            println!("dry run — v7 PQ→PQ transaction built and signed, NOT broadcast");
+            println!("dry run — v7 {tx_kind} transaction built and signed, NOT broadcast");
             println!("  txid:      {}", built.txid);
             println!("  amount:    {} zat ({:.8} ZEC)", built.output_zat, built.output_zat as f64 / 1e8);
             println!("  fee:       {} zat ({:.8} ZEC)", built.fee_zat, built.fee_zat as f64 / 1e8);
@@ -221,9 +288,9 @@ pub async fn send_from_pq(
             amount: built.output_zat,
             fee: built.fee_zat,
             recipient: recipient.to_string(),
-            tx_type: "pq→pq".into(),
+            tx_type: tx_kind.into(),
             block_height: 0,
-            memo: None,
+            memo: memo.map(str::to_string),
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -238,7 +305,7 @@ pub async fn send_from_pq(
                 "amount_zat": built.output_zat,
                 "fee_zat": built.fee_zat,
                 "input_count": built.input_count,
-                "type": "pq→pq",
+                "type": tx_kind,
                 "success": result.is_success(),
                 "error_code": result.error_code,
                 "error_message": result.error_message,

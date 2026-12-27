@@ -174,10 +174,10 @@ use zync_core::{
     ORCHARD_ACTIVATION_HEIGHT_TESTNET as ORCHARD_ACTIVATION_TESTNET,
 };
 
-struct CompactShieldedOutput {
-    epk: [u8; 32],
-    cmx: [u8; 32],
-    ciphertext: [u8; 52],
+pub(crate) struct CompactShieldedOutput {
+    pub(crate) epk: [u8; 32],
+    pub(crate) cmx: [u8; 32],
+    pub(crate) ciphertext: [u8; 52],
 }
 
 // Generic over the note-plaintext version: upstream orchard splits the
@@ -855,18 +855,18 @@ async fn sync_inner(
     Ok(found_total)
 }
 
-struct DecryptedNote {
-    value: u64,
-    nullifier: [u8; 32],
-    is_change: bool,
-    recipient: Vec<u8>,
-    rho: [u8; 32],
-    rseed: [u8; 32],
+pub(crate) struct DecryptedNote {
+    pub(crate) value: u64,
+    pub(crate) nullifier: [u8; 32],
+    pub(crate) is_change: bool,
+    pub(crate) recipient: Vec<u8>,
+    pub(crate) rho: [u8; 32],
+    pub(crate) rseed: [u8; 32],
 }
 
 /// try trial decryption with both external and internal IVKs
 /// extracts full note data needed for spending
-fn try_decrypt(
+pub(crate) fn try_decrypt(
     fvk: &FullViewingKey,
     ivk_ext: &PreparedIncomingViewingKey,
     ivk_int: &PreparedIncomingViewingKey,

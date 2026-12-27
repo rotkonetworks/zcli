@@ -3087,14 +3087,41 @@ async fn cmd_multisig(cli: &Cli, action: &MultisigAction) -> Result<(), Error> {
         MultisigAction::DeriveAddress {
             public_key_package,
             index,
+            sk,
         } => {
-            let address = ops::multisig::derive_address(public_key_package, *index)?;
+            let address =
+                ops::multisig::derive_address(public_key_package, *index, cli.is_mainnet(), sk.as_deref())?;
             if cli.json {
                 println!("{}", serde_json::json!({"address": address}));
             } else {
                 println!("{}", address);
             }
             Ok(())
+        }
+        MultisigAction::MigratePq(args) => {
+            let seed = if args.to.is_none() {
+                Some(load_seed(cli)?)
+            } else {
+                None
+            };
+            ops::multisig_migrate::migrate_pq(
+                seed.as_ref(),
+                &args.vaults,
+                args.pkp.as_deref(),
+                args.fvk.as_deref(),
+                args.sk.as_deref(),
+                &args.key_packages,
+                args.to.as_deref(),
+                args.account,
+                args.amount.as_deref(),
+                args.birthday,
+                args.fee,
+                args.dry_run,
+                &cli.endpoint,
+                cli.is_mainnet(),
+                cli.json,
+            )
+            .await
         }
         MultisigAction::SpendSign {
             key_package,

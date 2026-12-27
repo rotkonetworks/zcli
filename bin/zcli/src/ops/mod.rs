@@ -8,6 +8,7 @@ pub mod merchant;
 pub mod migrate;
 pub mod custody;
 pub mod multisig;
+pub mod multisig_migrate;
 pub mod send;
 pub mod send_ironwood;
 pub mod shield;
