@@ -10,8 +10,29 @@ which notes are yours. The chain is checked against a compiled anchor block,
 cross-checked against independent nodes, and, where the server offers it,
 against Zcash's own proof of work through FlyClient (ZIP-221).
 
+## install
+
+**macOS / Linux / WSL / Git Bash:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rotkonetworks/zcli/master/install.sh | sh
 ```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/rotkonetworks/zcli/master/install.ps1 | iex
+```
+
+**From source (Cargo):**
+
+```sh
 cargo install zecli
+```
+
+Quick start:
+
+```sh
 zcli init sync
 zcli view balance --json
 ```

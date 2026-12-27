@@ -27,3 +27,14 @@ jobs:
       - run: cargo test -p zync-core --locked
       - run: cargo test -p zidecar --lib --locked
       - run: cargo clippy --workspace --locked -- -D warnings
+
+  check-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: choco install protoc -y --no-progress
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: win-locked-v1
+      - run: cargo check --locked -p zecli -p zclid

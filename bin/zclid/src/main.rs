@@ -2,7 +2,9 @@ use clap::Parser;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tonic::transport::Server;
-use tracing::{error, info};
+#[cfg(unix)]
+use tracing::error;
+use tracing::info;
 
 mod auth;
 mod service;
@@ -14,7 +16,7 @@ pub mod proto {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "zclid")]
+#[command(name = "zclid", version)]
 #[command(about = "background wallet daemon for zcli")]
 struct Args {
     /// zidecar endpoint
@@ -115,7 +117,7 @@ pub type SharedState = Arc<RwLock<DaemonState>>;
 
 fn expand_tilde(p: &str) -> String {
     if let Some(stripped) = p.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             return format!("{}/{}", home, stripped);
         }
     }
@@ -219,66 +221,81 @@ async fn main() -> anyhow::Result<()> {
 
     let grpc_svc = proto::wallet_daemon_server::WalletDaemonServer::new(svc);
 
-    // unix socket for local zcli
-    let socket_path = expand_tilde(&args.socket);
-    if let Some(parent) = std::path::Path::new(&socket_path).parent() {
-        std::fs::create_dir_all(parent)?;
-        // restrict parent directory so other users can't access socket
-        #[cfg(unix)]
-        {
+    #[cfg(unix)]
+    {
+        // unix socket for local zcli
+        let socket_path = expand_tilde(&args.socket);
+        if let Some(parent) = std::path::Path::new(&socket_path).parent() {
+            std::fs::create_dir_all(parent)?;
+            // restrict parent directory so other users can't access socket
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
-    }
-    // remove stale socket — but only if it's actually a socket (prevent symlink attack)
-    let sp = std::path::Path::new(&socket_path);
-    if sp.exists() {
-        let meta = std::fs::symlink_metadata(sp)?;
-        if meta.file_type().is_symlink() {
-            anyhow::bail!(
-                "socket path {} is a symlink — refusing to proceed",
-                socket_path
-            );
+        // remove stale socket — but only if it's actually a socket (prevent symlink attack)
+        let sp = std::path::Path::new(&socket_path);
+        if sp.exists() {
+            let meta = std::fs::symlink_metadata(sp)?;
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "socket path {} is a symlink — refusing to proceed",
+                    socket_path
+                );
+            }
+            std::fs::remove_file(sp)?;
         }
-        std::fs::remove_file(sp)?;
+        let uds = tokio::net::UnixListener::bind(&socket_path)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let uds_stream = tokio_stream::wrappers::UnixListenerStream::new(uds);
+        info!("local socket: {}", socket_path);
+
+        // optional tcp for remote access (with bearer token auth)
+        if let Some(ref addr_str) = args.listen {
+            let addr: std::net::SocketAddr = addr_str.parse()?;
+
+            let token_path = expand_tilde("~/.zcli/zclid.token");
+            let token = auth::load_or_generate_token(&token_path)?;
+            info!("remote tcp: {}", addr);
+            info!("auth token: {}", token_path);
+
+            let tcp_svc = grpc_svc.clone();
+            let auth_layer = auth::AuthLayer::new(token);
+            tokio::spawn(async move {
+                if let Err(e) = Server::builder()
+                    .layer(auth_layer)
+                    .add_service(tcp_svc)
+                    .serve(addr)
+                    .await
+                {
+                    error!("tcp server failed: {}", e);
+                }
+            });
+        }
+
+        // serve on unix socket (main task)
+        Server::builder()
+            .add_service(grpc_svc)
+            .serve_with_incoming(uds_stream)
+            .await?;
     }
-    let uds = tokio::net::UnixListener::bind(&socket_path)?;
-    #[cfg(unix)]
+
+    #[cfg(not(unix))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    let uds_stream = tokio_stream::wrappers::UnixListenerStream::new(uds);
-    info!("local socket: {}", socket_path);
-
-    // optional tcp for remote access (with bearer token auth)
-    if let Some(ref addr_str) = args.listen {
+        let addr_str = args.listen.as_deref().unwrap_or("127.0.0.1:9067");
         let addr: std::net::SocketAddr = addr_str.parse()?;
-
         let token_path = expand_tilde("~/.zcli/zclid.token");
         let token = auth::load_or_generate_token(&token_path)?;
-        info!("remote tcp: {}", addr);
+        info!("tcp listener: {} (unix sockets unavailable on this OS)", addr);
         info!("auth token: {}", token_path);
-
-        let tcp_svc = grpc_svc.clone();
         let auth_layer = auth::AuthLayer::new(token);
-        tokio::spawn(async move {
-            if let Err(e) = Server::builder()
-                .layer(auth_layer)
-                .add_service(tcp_svc)
-                .serve(addr)
-                .await
-            {
-                error!("tcp server failed: {}", e);
-            }
-        });
+        Server::builder()
+            .layer(auth_layer)
+            .add_service(grpc_svc)
+            .serve(addr)
+            .await?;
     }
-
-    // serve on unix socket (main task)
-    Server::builder()
-        .add_service(grpc_svc)
-        .serve_with_incoming(uds_stream)
-        .await?;
 
     Ok(())
 }

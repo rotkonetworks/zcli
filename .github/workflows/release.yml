@@ -36,6 +36,9 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             cross: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            cross: false
 
     runs-on: ${{ matrix.os }}
 
@@ -66,6 +69,11 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install protobuf
 
+      - name: install protoc (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install protoc -y --no-progress
+
       - name: install aarch64 cross toolchain
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
@@ -74,7 +82,7 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu
           {
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
-            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+            echo "CC_aarch64-unknown-linux-gnu=aarch64-linux-gnu-gcc"
             echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"
             echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
           } >> "$GITHUB_ENV"
@@ -98,7 +106,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.target }}-target-release-
 
-      - name: build binaries
+      - name: build binaries (unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           cargo build --release --locked --target ${{ matrix.target }} \
@@ -111,7 +120,16 @@ jobs:
           cargo build --release --locked --target ${{ matrix.target }} \
             --manifest-path bin/poker/Cargo.toml --target-dir target
 
-      - name: strip + package binaries
+      - name: build binaries (windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} \
+            -p zecli \
+            -p zclid
+
+      - name: strip + package binaries (unix)
+        if: runner.os != 'Windows'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -146,11 +164,42 @@ jobs:
 
           ls -lah dist/
 
+      - name: package binaries (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bins = @('zcli', 'zclid')
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+
+          foreach ($bin in $bins) {
+            $src = "target/$env:TARGET/release/$bin.exe"
+            if (-not (Test-Path $src)) {
+              throw "missing binary: $src"
+            }
+
+            $stage = "stage/$bin-$env:TAG-$env:TARGET"
+            New-Item -ItemType Directory -Path $stage -Force | Out-Null
+            Copy-Item -Path $src -Destination "$stage/$bin.exe" -Force
+            if (Test-Path LICENSE) {
+              Copy-Item -Path LICENSE -Destination "$stage/LICENSE" -Force
+            }
+
+            Compress-Archive -Path $stage -DestinationPath "dist/$bin-$env:TAG-$env:TARGET.zip" -Force
+          }
+
+          Get-ChildItem dist
+
       - name: upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -185,8 +234,9 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
+          shopt -s nullglob
           ls -lah
-          sha256sum *.tar.gz | tee sha256sums.txt
+          sha256sum *.tar.gz *.zip | tee sha256sums.txt
 
       - name: create github release
         if: github.event_name == 'push'
@@ -196,13 +246,30 @@ jobs:
           name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
           body: |
-            Binaries below; see CHANGELOG.md / commit log for changes.
+            ### Install
 
-            Verify with:
+            **macOS / Linux / WSL / Git Bash:**
+
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/rotkonetworks/zcli/master/install.sh | sh
+            ```
+
+            (Or pin this release: `curl -fsSL https://github.com/rotkonetworks/zcli/releases/latest/download/install.sh | sh`)
+
+            **Windows (PowerShell):**
+
+            ```powershell
+            irm https://raw.githubusercontent.com/rotkonetworks/zcli/master/install.ps1 | iex
+            ```
+
+            ### Verify manually
 
             ```bash
             sha256sum -c sha256sums.txt --ignore-missing
             ```
           files: |
             dist/*.tar.gz
+            dist/*.zip
             dist/sha256sums.txt
+            install.sh
+            install.ps1

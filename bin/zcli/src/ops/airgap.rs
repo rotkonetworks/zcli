@@ -109,7 +109,8 @@ fn read_response_manual() -> Result<Vec<u8>, Error> {
 
     if trimmed.starts_with('/') || trimmed.starts_with('.') || trimmed.starts_with('~') {
         let path = if let Some(rest) = trimmed.strip_prefix("~/") {
-            if let Some(home) = std::env::var_os("HOME") {
+            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            {
                 format!("{}/{}", home.to_string_lossy(), rest)
             } else {
                 trimmed.to_string()

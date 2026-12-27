@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
 use crate::address;
@@ -680,11 +681,11 @@ pub fn resolve_forward_address(flag: Option<&str>) -> Result<Option<String>, Err
 /// atomically write data to path (write to tmp, fsync, rename)
 pub fn atomic_write(path: &str, data: &[u8]) -> Result<(), Error> {
     let tmp = format!("{}.tmp", path);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts
         .open(&tmp)
         .map_err(|e| Error::Other(format!("open {}: {}", tmp, e)))?;
     f.write_all(data)

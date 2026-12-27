@@ -805,6 +805,9 @@ pub fn inspect_pczt_outputs_core(
     bytes: &[u8],
     orchard_fvk_uview: &str,
 ) -> Result<serde_json::Value, String> {
+    if crate::pq_transparent::is_pczt_v3(bytes) {
+        return inspect_pczt_v3_outputs_core(bytes, orchard_fvk_uview);
+    }
     use orchard::keys::Scope;
     use zcash_keys::keys::UnifiedFullViewingKey;
     use zcash_protocol::consensus::MainNetwork;
@@ -1014,6 +1017,163 @@ pub fn inspect_pczt_outputs_core(
         "transparent_outputs": transparent_outputs,
         "fee_zat": fee_zat,
         "committed_outputs_error": committed_outputs_error,
+    }))
+}
+
+fn inspect_pczt_v3_outputs_core(
+    bytes: &[u8],
+    orchard_fvk_uview: &str,
+) -> Result<serde_json::Value, String> {
+    use zcash_address::unified::{pq_lookup, PqReceiver, PqScheme};
+    use zcash_keys::keys::UnifiedFullViewingKey;
+    use zcash_protocol::consensus::{MainNetwork, NetworkType, TestNetwork};
+
+    let mainnet = !orchard_fvk_uview.starts_with("uviewtest");
+    let net_type = if mainnet {
+        NetworkType::Main
+    } else {
+        NetworkType::Test
+    };
+    let ufvk = if mainnet {
+        UnifiedFullViewingKey::decode(&MainNetwork, orchard_fvk_uview)
+    } else {
+        UnifiedFullViewingKey::decode(&TestNetwork, orchard_fvk_uview)
+    }
+    .map_err(|e| format!("invalid UFVK: {}", e))?;
+    let fvk = ufvk
+        .orchard()
+        .ok_or_else(|| "UFVK has no orchard component".to_string())?;
+    let ivk_internal = fvk.to_ivk(orchard::keys::Scope::Internal);
+
+    let pczt = crate::pq_transparent::parse_pczt_v3_any_network(bytes)?;
+    let review = pczt
+        .review_shielded()
+        .map_err(|e| format!("pczt v3 review_shielded: {:?}", e))?;
+    let fee_zat = pczt
+        .fee()
+        .map_err(|e| format!("pczt v3 fee invalid: {:?}", e))?
+        .into_u64();
+
+    let global = pczt.global();
+    let tx_version = global.tx_version();
+    let consensus_branch_id = global.consensus_branch_id();
+    let expiry_height = u32::from(pczt.expiry_height());
+
+    let mut transparent_input_total: Option<u64> = Some(0);
+    let mut transparent_input_count: u32 = 0;
+    for inp in pczt.transparent().inputs() {
+        transparent_input_count += 1;
+        transparent_input_total =
+            transparent_input_total.and_then(|t| t.checked_add(inp.value().into_u64()));
+    }
+    for inp in pczt.pq_transparent().inputs() {
+        transparent_input_count += 1;
+        transparent_input_total =
+            transparent_input_total.and_then(|t| t.checked_add(inp.coin().value().into_u64()));
+    }
+
+    let mut transparent_outputs: Vec<serde_json::Value> = Vec::new();
+    for out in pczt.transparent().outputs() {
+        let raw_script = zcash_transparent::address::Script::from(out.script_pubkey());
+        let script_bytes: &[u8] = &raw_script.0 .0;
+        transparent_outputs.push(serde_json::json!({
+            "value_zat": out.value().into_u64(),
+            "script_pubkey_hex": hex::encode(script_bytes),
+            "address": transparent_address_for_script(script_bytes, mainnet),
+        }));
+    }
+    for out in pczt.pq_transparent().outputs() {
+        let txout = out.txout();
+        let scheme = PqScheme::from_byte(txout.scheme());
+        let addr = pq_lookup::encode(net_type, PqReceiver::new(scheme, *txout.commitment()));
+        transparent_outputs.push(serde_json::json!({
+            "value_zat": txout.value().into_u64(),
+            "script_pubkey_hex": "",
+            "address": addr,
+        }));
+    }
+
+    let mut actions_json: Vec<serde_json::Value> = Vec::new();
+    let mut total_send_zat: u64 = 0;
+    let mut total_change_zat: u64 = 0;
+    let mut decrypted_count: u32 = 0;
+    let mut computed_sighash_hex = String::new();
+
+    for (idx, act) in review.ironwood.iter().enumerate() {
+        if computed_sighash_hex.is_empty() && act.alpha.is_some() {
+            computed_sighash_hex = hex::encode(act.sighash);
+        }
+        let val = act.output_value.into_u64();
+        let recipient_opt = Option::<orchard::Address>::from(
+            orchard::Address::from_raw_address_bytes(&act.recipient),
+        );
+        let is_change = recipient_opt
+            .map(|a| ivk_internal.diversifier_index(&a).is_some())
+            .unwrap_or(false);
+        if val > 0 {
+            decrypted_count += 1;
+            if is_change {
+                total_change_zat = total_change_zat.saturating_add(val);
+            } else {
+                total_send_zat = total_send_zat.saturating_add(val);
+            }
+        }
+        let recipient_hex = hex::encode(act.recipient);
+        actions_json.push(serde_json::json!({
+            "index": idx as u32,
+            "pool": "ironwood",
+            "amount_zat": val,
+            "recipient_raw_hex": recipient_hex,
+            "is_change": is_change,
+            "decrypted": val > 0,
+            "committed_value_zat": val,
+            "committed_recipient_raw_hex": recipient_hex,
+            "cmx_verified": true,
+            "recipient_scope": if is_change { "internal" } else { "external" },
+        }));
+    }
+    if computed_sighash_hex.is_empty() {
+        if let Some(first) = review.ironwood.first() {
+            computed_sighash_hex = hex::encode(first.sighash);
+        }
+    }
+
+    let vb_orchard = pczt
+        .orchard_value_balance()
+        .map(i64::from)
+        .unwrap_or(0);
+    let vb_ironwood = pczt
+        .ironwood_value_balance()
+        .map(i64::from)
+        .unwrap_or(0);
+    let vb_sapling = pczt
+        .sapling_value_balance()
+        .map(i64::from)
+        .unwrap_or(0);
+
+    Ok(serde_json::json!({
+        "actions": actions_json,
+        "summary": {
+            "total_send_zat": total_send_zat,
+            "total_change_zat": total_change_zat,
+            "decrypted_count": decrypted_count,
+            "action_count": review.ironwood.len() as u32,
+        },
+        "computed_sighash_hex": computed_sighash_hex,
+        "expiry_height": expiry_height,
+        "tx_version": tx_version,
+        "consensus_branch_id": consensus_branch_id,
+        "value_balance_zat": {
+            "orchard": vb_orchard,
+            "ironwood": vb_ironwood,
+            "sapling": vb_sapling,
+        },
+        "sapling_present": pczt.has_sapling(),
+        "transparent_input_count": transparent_input_count,
+        "transparent_input_total_zat": transparent_input_total,
+        "transparent_outputs": transparent_outputs,
+        "fee_zat": fee_zat,
+        "committed_outputs_error": serde_json::Value::Null,
     }))
 }
 
@@ -1431,4 +1591,72 @@ pub fn frost_relay_sign_challenge(
     let sig = frost_spend::relay_cipher::sign_challenge(&sk, msg, &mut rand_core::OsRng)
         .map_err(|e| JsError::new(&e))?;
     Ok(hex::encode(sig))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use incrementalmerkletree::Hashable;
+
+    #[test]
+    fn frost_inspect_pczt_v3_reports_pq_output_and_ironwood_change() {
+        let sk_bytes = [0x42u8; 32];
+        let dealer = frost_spend::orchestrate::dealer_keygen(2, 3).unwrap();
+        let pkp: frost_spend::frost_keys::PublicKeyPackage =
+            frost_spend::orchestrate::from_hex(&dealer.public_key_package_hex).unwrap();
+        let fvk = frost_spend::keys::derive_fvk_from_sk(sk_bytes, &pkp).unwrap();
+        let ufvk_str = {
+            use zcash_address::unified::{Encoding, Fvk, Revision, Ufvk, Uitem};
+            Ufvk::try_from_items(Revision::R0, vec![Uitem::Data(Fvk::Orchard(fvk.to_bytes()))])
+                .unwrap()
+                .encode(&zcash_protocol::consensus::NetworkType::Test)
+        };
+        let vault_addr = fvk.address_at(0u64, orchard::keys::Scope::External);
+
+        let rho = orchard::note::Rho::from_bytes(&[0x13u8; 32]).unwrap();
+        let rseed = orchard::note::RandomSeed::from_bytes([0x24u8; 32], &rho).unwrap();
+        let note = orchard::Note::from_parts(
+            vault_addr,
+            orchard::value::NoteValue::from_raw(500_000),
+            rho,
+            rseed,
+            orchard::note::NoteVersion::V3,
+        )
+        .unwrap();
+        let path = orchard::tree::MerklePath::from_parts(
+            0,
+            [orchard::tree::MerkleHashOrchard::empty_root(0.into()); 32],
+        );
+        let anchor = path.root(note.commitment().into());
+        let dest = crate::pq_transparent::derive_bonsai_address_core(&[0x99u8; 64], 0, false)
+            .unwrap();
+        let fee = crate::pq_transparent::zip317_ironwood_to_pq_fee(1, true);
+        let pair = crate::pq_transparent::build_v7_pq_send_pczt_core(
+            zcash_protocol::consensus::TestNetwork,
+            &fvk,
+            vec![(note, path)],
+            &dest.address,
+            200_000,
+            fee,
+            anchor,
+            4_750_000,
+            crate::node_params::NU8_BRANCH_ID,
+            40,
+        )
+        .unwrap();
+
+        let inspected = inspect_pczt_outputs_core(&pair.device_pczt, &ufvk_str).unwrap();
+        assert_eq!(inspected["tx_version"], 7);
+        assert_eq!(inspected["sapling_present"], false);
+        assert_eq!(inspected["fee_zat"], fee);
+        assert_eq!(inspected["transparent_outputs"][0]["address"], dest.address);
+        assert_eq!(inspected["transparent_outputs"][0]["value_zat"], 200_000);
+        assert_eq!(
+            inspected["summary"]["total_change_zat"],
+            500_000 - 200_000 - fee
+        );
+        assert!(inspected["computed_sighash_hex"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64));
+    }
 }

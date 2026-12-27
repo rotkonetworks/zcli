@@ -4,7 +4,7 @@
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "zcli", about = "zcash wallet CLI - ssh keys as wallet seed")]
+#[command(name = "zcli", version, about = "zcash wallet CLI - ssh keys as wallet seed")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -86,7 +86,8 @@ impl Cli {
 
     pub fn expand_tilde(path: &str) -> String {
         if let Some(rest) = path.strip_prefix("~/") {
-            if let Some(home) = std::env::var_os("HOME") {
+            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            {
                 return format!("{}/{}", home.to_string_lossy(), rest);
             }
         }

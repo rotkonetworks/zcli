@@ -73,7 +73,9 @@ pub fn set_testnet(enabled: bool) {
 
 /// ~/.zcli on mainnet, ~/.zcli/testnet on testnet
 fn zcli_dir() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
     if TESTNET.get().copied().unwrap_or(false) {
         format!("{}/.zcli/testnet", home)
     } else {
@@ -307,7 +309,7 @@ impl Wallet {
             .map_err(|e| Error::Wallet(format!("cannot open wallet db at {}: {}", path, e)))?;
         // migrate: remove stale keys from pre-0.5.3 when FVK was stored in main wallet
         // only clean up the main wallet (not the watch wallet)
-        if !is_watch_mode() && !path.ends_with("/watch") {
+        if !is_watch_mode() && !path.ends_with("/watch") && !path.ends_with("\\watch") {
             let _ = db.remove(b"wallet_mode");
             let _ = db.remove(b"full_viewing_key");
         }

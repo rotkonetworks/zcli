@@ -1390,7 +1390,9 @@ async fn cmd_license_server(
 
     // open license database
     let license_dir = dir.map(String::from).unwrap_or_else(|| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".into());
         format!("{}/.zcli/license", home)
     });
     let license_db = ops::license::open_license_db(&license_dir)?;
