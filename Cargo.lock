@@ -7356,7 +7356,7 @@ dependencies = [
 
 [[package]]
 name = "zclid"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -7384,7 +7384,7 @@ dependencies = [
 
 [[package]]
 name = "zecli"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
