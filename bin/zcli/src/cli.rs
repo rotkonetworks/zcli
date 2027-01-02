@@ -64,7 +64,7 @@ pub const MAINNET_ENDPOINT: &str = "https://zcash.rotko.net";
 // testzcash.rotko.net (the default up to v0.9.0) still resolves to the same
 // backend; it is deprecated and goes away once those releases have aged out.
 pub const TESTNET_ENDPOINT: &str = "https://tzcash.rotko.net";
-pub const MAINNET_VERIFY_ENDPOINTS: &str = "https://na.zec.rocks,https://eu.zec.rocks,https://ap.zec.rocks,https://us.zec.stardust.rest,https://eu.zec.stardust.rest,https://jp.zec.stardust.rest";
+pub const MAINNET_VERIFY_ENDPOINTS: &str = "https://na.zec.rocks,https://eu.zec.rocks,https://ap.zec.rocks,https://us.zec.stardust.rest,https://eu.zec.stardust.rest,https://jp.zec.stardust.rest,https://rpc.fastz.cash";
 
 impl Cli {
     pub fn is_mainnet(&self) -> bool {

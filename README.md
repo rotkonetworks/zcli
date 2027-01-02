@@ -189,7 +189,8 @@ no value to anyone else, but it is one-way. Use `--dry-run` first.
    compiled into the binary, and the server must return that block.
 2. **cross-verification** — the tip hash is checked against independent
    lightwalletd nodes (`--verify-endpoints` / `ZCLI_VERIFY_ENDPOINTS`,
-   comma-separated; defaults to the zec.rocks and zec.stardust.rest regions),
+   comma-separated; defaults to the zec.rocks and zec.stardust.rest regions
+   and rpc.fastz.cash),
    requiring >2/3 agreement.
 3. **FlyClient** — when the server runs with `--flyclient`, a FlyClient proof
    over the ZIP-221 history tree: sampled headers with valid Equihash, MMR

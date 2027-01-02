@@ -158,7 +158,8 @@ and the target flags from the workspace `.cargo/config.toml`.
 
 ## Cross-verification endpoints
 
-`endpoints::CROSSVERIFY_MAINNET`, one node per region from two operators:
+`endpoints::CROSSVERIFY_MAINNET`, one node per region from two operators, and
+a third operator that routes one name to the nearest region:
 
 | Endpoint | Operator | Region |
 |----------|----------|--------|
@@ -168,8 +169,10 @@ and the target flags from the workspace `.cargo/config.toml`.
 | `us.zec.stardust.rest` | Chainsafe | US |
 | `eu.zec.stardust.rest` | Chainsafe | Europe |
 | `jp.zec.stardust.rest` | Chainsafe | Japan |
+| `rpc.fastz.cash` | Zcash Labs | Nearest region |
 
-`endpoints::CROSSVERIFY_TESTNET` holds `testnet.zec.rocks`. The individual
+`endpoints::CROSSVERIFY_TESTNET` holds `testnet.zec.rocks` and
+`testnet.fastz.cash`. The individual
 `LIGHTWALLETD_*` constants are public too, and `client` re-exports all of them.
 
 ## License
